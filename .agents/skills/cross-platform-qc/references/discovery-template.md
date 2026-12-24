@@ -29,7 +29,7 @@ Save to: `e2e/<feature>/DISCOVERY.md`
 
 - **In Scope**: `<screens, states, user journeys covered>`
 - **Out of Scope**: `<deferred items, backend-only tasks>`
-- **Test Account / Seed Data Requirements**: `<e.g. QA account with balance >= 100,000 VND and >= 1 saved item>`
+- **Test Account / Seed Data Requirements**: `<e.g. QA account with balance >= $100 and >= 1 saved item>`
 
 ---
 
@@ -37,8 +37,8 @@ Save to: `e2e/<feature>/DISCOVERY.md`
 
 | Business Rule (PRD) | Concrete Examples (→ Scenarios) | UI / Copy Truth (Figma) | Open Questions |
 | :--- | :--- | :--- | :--- |
-| **Rule 1**: `<e.g. Wallet payment succeeds when balance >= order total>` | - `TC-01`: Balance 100k, order 50k → Paid, balance 50k | Title `"Payment Successful"`, green check icon, CTA `"View Order"` | Should balance update immediately or after pull-to-refresh? |
-| **Rule 2**: `<e.g. Insufficient balance blocks checkout>` | - `TC-02`: Balance 20k, order 50k → Error banner, CTA disabled | Banner `"Insufficient balance"`, CTA `"Top Up"` | Does iOS show inline error or bottom sheet? |
+| **Rule 1**: `<e.g. Wallet payment succeeds when balance >= order total>` | - `TC-01`: Balance $100, order $50 → Paid, balance $50 | Title `"Payment Successful"`, green check icon, CTA `"View Order"` | Should balance update immediately or after pull-to-refresh? |
+| **Rule 2**: `<e.g. Insufficient balance blocks checkout>` | - `TC-02`: Balance $20, order $50 → Error banner, CTA disabled | Banner `"Insufficient balance"`, CTA `"Top Up"` | Does iOS show inline error or bottom sheet? |
 
 ---
 

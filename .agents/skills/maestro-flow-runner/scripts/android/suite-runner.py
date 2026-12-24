@@ -826,7 +826,7 @@ SYSTEM_POPUP_RULES = [
 ]
 
 SAFE_CLOSE_HINT_RE = re.compile(
-    r"^(close|dismiss|skip|later|not now|got it|no thanks|đóng|bỏ qua|để sau|đã hiểu)$",
+    r"^(close|dismiss|skip|later|not now|got it|no thanks)$",
     re.IGNORECASE,
 )
 SAFE_CLOSE_ID_RE = re.compile(r"(?:btn|iv|ic|img|action)[_-]?(?:close|dismiss|skip)(?:[_-].*)?$", re.IGNORECASE)

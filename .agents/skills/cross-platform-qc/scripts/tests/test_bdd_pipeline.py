@@ -80,7 +80,7 @@ class TestBddPipeline(unittest.TestCase):
         self.assertEqual(len(tc01.steps), 3)
 
         # Scenario Outline expansion + placeholder substitution
-        self.assertIn("wallet balance 20,000 VND", tc02.precondition)
+        self.assertIn("wallet balance $20", tc02.precondition)
         self.assertIn("Insufficient wallet balance", tc02.expected_figma)
         self.assertIn("EXPIRED2025", tc03.steps[0])
         self.assertIn("Promo code has expired", tc03.expected_figma)
@@ -168,7 +168,7 @@ class TestBddPipeline(unittest.TestCase):
                     {
                         "tc_id": "TC-01",
                         "status": "PASS",
-                        "observed": "Title 'Payment Successful', balance reduced to 50,000 VND.",
+                        "observed": "Title 'Payment Successful', balance reduced to $50.",
                         "screenshot": f"result/{feature}/{run_id}/android/screenshots/TC-01.png",
                         "flow": f"maestro/Android/{feature}/tc-01-wallet-checkout.yaml",
                         "notes": "",
@@ -202,7 +202,7 @@ class TestBddPipeline(unittest.TestCase):
                     {
                         "tc_id": "TC-01",
                         "status": "PASS",
-                        "observed": "Title 'Payment Successful', balance reduced to 50,000 VND.",
+                        "observed": "Title 'Payment Successful', balance reduced to $50.",
                         "screenshot": f"result/{feature}/{run_id}/ios/screenshots/TC-01.png",
                         "flow": f"maestro/iOS/{feature}/tc-01-wallet-checkout.yaml",
                         "notes": "",

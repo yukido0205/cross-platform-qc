@@ -15,21 +15,21 @@ Feature: Checkout with Wallet Balance
   PRD: <PRD link or doc path>
   Figma: <Figma URL / node>
   Spec / Notes: <additional spec or N/A>
-  Test Account: Signed-in QA account with wallet balance >= 100,000 VND and 1 item in Cart
+  Test Account: Signed-in QA account with wallet balance >= $100 and 1 item in Cart
 
   Background:
     Given the user is signed in with a verified QA account
-    And the app is on the "Cart" screen with 1 item priced at "50,000 VND"
+    And the app is on the "Cart" screen with 1 item priced at "$50"
 
   Rule: Sufficient wallet balance completes checkout immediately
 
     @TC-01 @P0 @E2E-Real
     Scenario: Complete checkout with sufficient wallet balance
-      Given the user has a wallet balance of at least "100,000 VND"
+      Given the user has a wallet balance of at least "$100"
       When the user taps "Checkout"
       And selects payment method "Wallet"
       And taps "Confirm Payment"
-      Then [PRD] the order is created, wallet balance decreases by "50,000 VND", and the app navigates to the Order Confirmation screen
+      Then [PRD] the order is created, wallet balance decreases by "$50", and the app navigates to the Order Confirmation screen
       And [Figma] the screen shows title "Payment Successful", a green check icon, and primary button "View Order"
 
   Rule: Invalid or insufficient payment inputs are rejected with clear guidance
@@ -43,5 +43,5 @@ Feature: Checkout with Wallet Balance
 
       Examples:
         | tc_id | precondition_state       | input_value | expected_copy              |
-        | TC-02 | wallet balance 20,000 VND | Wallet      | Insufficient wallet balance |
+        | TC-02 | wallet balance $20       | Wallet      | Insufficient wallet balance |
         | TC-03 | expired promo code field | EXPIRED2025 | Promo code has expired     |
