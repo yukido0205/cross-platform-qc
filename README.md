@@ -20,20 +20,7 @@ All artifacts (flows, helpers, results, screenshots, logs, and token usage) are 
 
 ## Two Workflows at a Glance
 
-```mermaid
-flowchart TD
-    REQ["QC Request"]
-    REQ -->|"New Feature / Epic (PRD + Figma)"| VF["verify-feature\nCompare & Break"]
-    REQ -->|"Bug Fix / Defect / issues/*.md"| VI["verify-issue\nInvestigate & Lock-In"]
-
-    VF --> VF1["Phase 0-1: Lean Discovery\nScreen Map + State Matrix + Edge Cases\n-> e2e/<feature>/<feature>.feature"]
-    VF1 --> VF2["Phase 2: Parallel / Staged Maestro\nAndroid & iOS (2x Repro on FAIL)"]
-    VF2 --> VF3["Phase 3: AC Coverage Map +\nLIVING-DOCS + PARITY-MATRIX + issues/"]
-
-    VI --> VI1["Step 1-2: Intake (Fast/Full Track)\n+ Baseline Gate (1-Flow Fail -> Pass)"]
-    VI1 --> VI2["Step 3-4: Direct Fix (+2x Stability)\n+ Fix-Shape Variants + 0-Token Regression"]
-    VI2 --> VI3["Step 5: ISSUE-VERIFICATION-REPORT\n(Before vs After) + @Regression Lock-In"]
-```
+![QC verification flow](docs/assets/qc-verification-flow.png)
 
 | Dimension | `verify-feature` (New Feature) | `verify-issue` (Bug / Issue Fix) |
 | :--- | :--- | :--- |
