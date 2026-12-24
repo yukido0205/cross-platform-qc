@@ -1,0 +1,17 @@
+{
+  "qc-workspace-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|read_file|view_file|run_command|Write|Edit|MultiEdit|Read|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/pre-tool-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

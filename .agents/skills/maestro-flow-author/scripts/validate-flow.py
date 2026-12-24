@@ -3,7 +3,7 @@
 validate-flow.py — Standalone static validator for Maestro YAML flows (Android & iOS).
 
 Enforces:
-1. Flow file naming: tc-NN-<slug>.yaml (QC standard), ac-NN-<slug>.yaml, or _*.yaml helpers
+1. Flow file naming: tc-NN-<slug>.yaml (verify-feature), bv-NN-<slug>.yaml (verify-issue), ac-NN-<slug>.yaml, or _*.yaml helpers
 2. Anti-flakiness checks:
    - Prohibits hardcoded coordinate taps (point: "x, y")
    - Requires assertions (assertVisible, assertTrue, assertNotVisible) on non-helper flows
@@ -34,7 +34,7 @@ BLUE = "\033[94m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
-FILE_PATTERN = re.compile(r"^((?:tc|ac)-\d{2}-[a-z0-9-]+\.yaml|_.*\.yaml)$")
+FILE_PATTERN = re.compile(r"^((?:tc|ac|bv)-\d{2}-[a-z0-9-]+\.yaml|_.*\.yaml)$")
 ASSERTION_PATTERN = re.compile(r"^\s*-\s*(assertVisible|assertTrue|assertNotVisible):", re.MULTILINE)
 COORDINATE_TAP_PATTERN = re.compile(r"point:\s*[\"']?\s*\d+\s*,\s*\d+", re.IGNORECASE)
 EXCESSIVE_SLEEP_PATTERN = re.compile(r"^\s*-\s*sleep:\s*(\d+)", re.MULTILINE)
@@ -66,8 +66,8 @@ def validate_file(path: Path) -> tuple[list[str], list[str]]:
 
     if not FILE_PATTERN.match(filename):
         errors.append(
-            f"Invalid filename '{filename}'. Test flows must match 'tc-NN-<slug>.yaml' or "
-            f"'ac-NN-<slug>.yaml', and helpers must start with '_' (e.g. _nav-home.yaml)."
+            f"Invalid filename '{filename}'. Test flows must match 'tc-NN-<slug>.yaml', "
+            f"'bv-NN-<slug>.yaml', or 'ac-NN-<slug>.yaml', and helpers must start with '_' (e.g. _nav-home.yaml)."
         )
 
     try:

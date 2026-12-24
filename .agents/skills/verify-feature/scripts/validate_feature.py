@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Static BDD linter for Gherkin .feature specifications in cross-platform-qc.
+"""Static BDD linter for Gherkin .feature specifications in verify-feature (cross-platform-qc).
 
 Validates:
 - Valid Feature / Scenario structure (Given / When / Then)
 - Unique, sequential immutable @TC-01..@TC-N IDs (including Scenario Outline Examples `tc_id` column)
 - Required execution mode tags (@E2E-Real | @E2E-Fault | @E2E-Stress | @Unit-Test-Delegated)
 - Priority tags (@P0..@P3) and [Figma] UI/copy expectations on @E2E-Real scenarios
+- Anti-Confirmation-Bias coverage warnings (error/fault/stress states on multi-scenario specs)
 - Strict black-box hygiene (warns on white-box/implementation leakage in steps)
 """
 
@@ -30,6 +31,11 @@ VALID_MODE_TAGS = {
     "@unit-test-delegated",
 }
 PRIORITY_TAG_RE = re.compile(r"^@P[0-3]$", re.IGNORECASE)
+AC_TAG_RE = re.compile(r"^@AC-\d+$", re.IGNORECASE)
+STATE_ERROR_EMPTY_RE = re.compile(
+    r"(@state-(?:error|empty|loading)|error|invalid|empty|offline|timeout|fail|reject|insufficient|expired)",
+    re.IGNORECASE,
+)
 
 # Patterns that indicate white-box / implementation leakage inside black-box Gherkin steps
 LEAKAGE_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
@@ -130,21 +136,54 @@ def lint_feature(feature_path: Path) -> Tuple[List[str], List[str], int]:
                 f"TC IDs are not sequential 1..{len(numeric_ids)}: got {sorted(numeric_ids)}."
             )
 
+    # 8. Anti-Confirmation-Bias coverage checks on multi-scenario feature specs
+    if len(doc.specs) >= 3:
+        all_lower_tags = {t.lower() for s in doc.specs for t in s.tags}
+        has_resiliency = bool(
+            all_lower_tags & {"@e2e-fault", "@e2e-stress", "@unit-test-delegated"}
+        )
+        has_error_or_edge = any(
+            STATE_ERROR_EMPTY_RE.search(f"{s.title} {' '.join(s.tags)} {s.expected_prd} {s.expected_figma}")
+            for s in doc.specs
+        )
+        if not has_error_or_edge:
+            warnings.append(
+                "Feature has >=3 scenarios but no visible error/empty/loading state coverage "
+                "(add @State-Error / @State-Empty / @State-Loading scenarios or verify UI State Matrix)."
+            )
+        if not has_resiliency:
+            warnings.append(
+                "Feature has >=3 scenarios but only @E2E-Real happy-path tags "
+                "(consider adding @E2E-Fault, @E2E-Stress, or @Unit-Test-Delegated scenarios to avoid Confirmation Bias)."
+            )
+
     return errors, warnings, len(doc.specs)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Validate Gherkin .feature specifications for cross-platform-qc."
+        description="Validate Gherkin .feature specifications for verify-feature (cross-platform-qc)."
     )
     parser.add_argument("feature_files", nargs="+", type=Path, help="Path(s) to .feature file(s)")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    parser.add_argument(
+        "--require-ac",
+        action="store_true",
+        help="Warn/fail if scenarios are missing @AC-XX traceability tags for LIVING-DOCS AC Coverage Map",
+    )
     args = parser.parse_args()
 
     exit_code = 0
     for path in args.feature_files:
         resolved = path.resolve()
         errors, warnings, count = lint_feature(resolved)
+        if args.require_ac and resolved.is_file():
+            doc = parse_feature_document(resolved, strict_ids=False)
+            for spec in doc.specs:
+                if not any(AC_TAG_RE.match(t) for t in spec.tags):
+                    warnings.append(
+                        f"[{spec.tc_id or spec.title}] Missing @AC-XX tag (--require-ac enabled)."
+                    )
         status = "OK"
         if errors or (args.strict and warnings):
             status = "FAIL"

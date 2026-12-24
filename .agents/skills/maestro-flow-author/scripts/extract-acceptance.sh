@@ -15,7 +15,7 @@ step_filter="${2:-}"
 # Case 0: Gherkin .feature specification
 if [[ "$file" == *.feature ]]; then
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  bdd_dir="$(cd "$script_dir/../../cross-platform-qc/scripts" && pwd)"
+  bdd_dir="$(cd "$script_dir/../../verify-feature/scripts" && pwd)"
   python3 - "$bdd_dir" "$file" "$step_filter" <<'PY'
 import sys
 from pathlib import Path

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Zero-token Maestro batch runner for Cross-Platform Parity QC.
+"""Zero-token Maestro batch runner for `verify-feature` and `verify-issue`.
 
-Runs all matching `tc-*.yaml` flows for a feature & platform, stores full logs
-on disk under `result/<feature>/<run-id>/<platform>/logs/`, and writes a compact
-`results.json` plus a short stdout summary (safe for direct Terminal/CI use or
-single-command agent execution).
+Runs matching `tc-*.yaml` (feature) or `bv-*.yaml` (issue) flows for a platform,
+stores full logs on disk under `result/`, and writes a compact `results.json`
+plus a short stdout summary (safe for direct Terminal/CI use or single-command
+agent execution).
 """
 
 import argparse
@@ -20,12 +20,12 @@ from pathlib import Path
 from typing import Optional
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
-BDD_SCRIPTS_DIR = WORKSPACE_ROOT / ".agents" / "skills" / "cross-platform-qc" / "scripts"
+BDD_SCRIPTS_DIR = WORKSPACE_ROOT / ".agents" / "skills" / "verify-feature" / "scripts"
 if str(BDD_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(BDD_SCRIPTS_DIR))
 
 PLATFORM_DIR = {"android": "Android", "ios": "iOS"}
-TC_ID_RE = re.compile(r"^(tc-\d+)", re.IGNORECASE)
+FLOW_ID_RE = re.compile(r"^((?:tc|bv)-\d+)", re.IGNORECASE)
 
 
 def resolve_spec_path(feature: str, explicit_spec: Optional[str]) -> Optional[Path]:
@@ -55,7 +55,7 @@ def find_maestro() -> str:
 
 
 def extract_tc_id(flow_path: Path) -> str:
-    m = TC_ID_RE.match(flow_path.name)
+    m = FLOW_ID_RE.match(flow_path.name)
     return m.group(1).upper() if m else flow_path.stem.upper()
 
 
@@ -118,30 +118,51 @@ def run_maestro_once(cmd: list[str], timeout: int) -> tuple[str, str, str, float
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Maestro TC suite in batch mode.")
-    parser.add_argument("--feature", required=True, help="Feature folder name, e.g. checkout")
+    parser = argparse.ArgumentParser(description="Run Maestro TC or Issue (BV) suite in batch mode.")
+    target_group = parser.add_mutually_exclusive_group(required=True)
+    target_group.add_argument("--feature", default=None, help="Feature folder name, e.g. checkout")
+    target_group.add_argument("--issue", default=None, help="Issue folder name under maestro/<Platform>/_issues/, e.g. app-8092")
     parser.add_argument("--platform", required=True, choices=["android", "ios"], help="Target platform")
+    parser.add_argument("--mode", choices=["verify", "repro"], default="verify", help="verify (expect PASS) or repro (expect FAIL on pre-fix build to confirm baseline)")
     parser.add_argument("--device", default=None, help="Device ID (e.g. emulator-5554 or iOS simulator UDID)")
     parser.add_argument("--run-id", default=None, help="Run ID folder (default: YYYY-MM-DD_HHMM)")
-    parser.add_argument("--only", default=None, help="Comma-separated TC IDs to run, e.g. TC-02,TC-07")
+    parser.add_argument("--only", default=None, help="Comma-separated IDs to run, e.g. TC-02,TC-07 or BV-01")
     parser.add_argument("--tag", action="append", default=[], help="Filter flows by Gherkin tag from .feature spec, e.g. --tag @P0 (repeatable or comma-separated)")
     parser.add_argument("--spec", default=None, help="Optional path to .feature or QC-TEST-PLAN.md (default: auto-detect under e2e/<feature>/)")
     parser.add_argument("--screenshots", choices=["none", "fail", "all"], default="fail", help="When to capture screenshots")
     parser.add_argument("--timeout", type=int, default=180, help="Per-flow timeout in seconds (default: 180)")
-    parser.add_argument("--repro-on-fail", type=int, default=2, help="Independent clean reproduction runs when a flow fails (default: 2; 0 to disable)")
+    parser.add_argument("--repro-on-fail", type=int, default=2, help="Independent clean reproduction runs when a flow fails in verify mode (default: 2; 0 to disable)")
     parser.add_argument("--env", action="append", default=[], help="Extra Maestro env var KEY=VAL (repeatable)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned flows without executing Maestro")
     args = parser.parse_args()
 
-    flows_dir = WORKSPACE_ROOT / "maestro" / PLATFORM_DIR[args.platform] / args.feature
+    is_issue = bool(args.issue)
+    target_slug = args.issue if is_issue else args.feature
+    if is_issue:
+        flows_dir = WORKSPACE_ROOT / "maestro" / PLATFORM_DIR[args.platform] / "_issues" / args.issue
+        flow_glob = "bv-*.yaml"
+        spec_path = (
+            (Path(args.spec) if Path(args.spec).is_absolute() else WORKSPACE_ROOT / args.spec)
+            if args.spec
+            else (WORKSPACE_ROOT / "e2e" / "issues" / args.issue / "ISSUE-VERIFY.md")
+        )
+        if not spec_path.is_file():
+            spec_path = None
+    else:
+        flows_dir = WORKSPACE_ROOT / "maestro" / PLATFORM_DIR[args.platform] / args.feature
+        flow_glob = "tc-*.yaml"
+        spec_path = resolve_spec_path(args.feature, args.spec)
+
     if not flows_dir.is_dir():
         print(f"ERROR: Flows directory not found: {flows_dir}", file=sys.stderr)
         return 2
 
-    flows = sorted(flows_dir.glob("tc-*.yaml"))
-    spec_path = resolve_spec_path(args.feature, args.spec)
+    flows = sorted(flows_dir.glob(flow_glob))
 
     if args.tag:
+        if is_issue:
+            print("ERROR: --tag is only supported with --feature and a Gherkin .feature spec.", file=sys.stderr)
+            return 2
         raw_tags = [t.strip() for item in args.tag for t in item.split(",") if t.strip()]
         if not spec_path or spec_path.suffix.lower() != ".feature":
             print(
@@ -166,17 +187,22 @@ def main() -> int:
             return 2
 
     if not flows:
-        print(f"ERROR: No matching tc-*.yaml flows found in {flows_dir}", file=sys.stderr)
+        print(f"ERROR: No matching {flow_glob} flows found in {flows_dir}", file=sys.stderr)
         return 2
 
     run_id = args.run_id or dt.datetime.now().strftime("%Y-%m-%d_%H%M")
-    out_dir = WORKSPACE_ROOT / "result" / args.feature / run_id / args.platform
+    if is_issue:
+        phase_dir = "baseline" if args.mode == "repro" else "post-fix"
+        out_dir = WORKSPACE_ROOT / "result" / "issues" / args.issue / run_id / phase_dir / args.platform
+    else:
+        out_dir = WORKSPACE_ROOT / "result" / args.feature / run_id / args.platform
     logs_dir = out_dir / "logs"
     shots_dir = out_dir / "screenshots"
     maestro_bin = find_maestro()
 
     if args.dry_run:
-        print(f"[DRY-RUN] {args.platform} | feature={args.feature} | run_id={run_id} | flows={len(flows)}")
+        target_label = f"issue={args.issue}" if is_issue else f"feature={args.feature}"
+        print(f"[DRY-RUN] {args.platform} | {target_label} | mode={args.mode} | run_id={run_id} | flows={len(flows)}")
         print(f"[DRY-RUN] maestro={maestro_bin} | output={out_dir.relative_to(WORKSPACE_ROOT)}")
         for f in flows:
             print(f"  - {extract_tc_id(f)}: {f.relative_to(WORKSPACE_ROOT)}")
@@ -220,7 +246,7 @@ def main() -> int:
         repro_status = ""
         repro_logs = []
 
-        if status == "FAIL" and args.repro_on_fail > 0:
+        if status == "FAIL" and args.mode == "verify" and args.repro_on_fail > 0:
             repro_runs = args.repro_on_fail
             for idx in range(1, repro_runs + 1):
                 r_status, r_combined, _r_err, _r_dur = run_maestro_once(cmd, args.timeout)
@@ -238,18 +264,24 @@ def main() -> int:
 
         if status == "PASS":
             pass_count += 1
-            print(f"[PASS] {tc_id} ({duration}s)")
+            if args.mode == "repro":
+                print(f"[BASELINE NOT REPRODUCED - PASS] {tc_id} ({duration}s)")
+            else:
+                print(f"[PASS] {tc_id} ({duration}s)")
         else:
             fail_count += 1
-            repro_tag = ""
-            if repro_runs > 0:
-                if repro_status == "confirmed":
-                    repro_tag = f" [repro {repro_failures}/{repro_runs}]"
-                elif repro_status == "flaky":
-                    repro_tag = f" [FLAKY repro {repro_failures}/{repro_runs}]"
-                else:
-                    repro_tag = f" [RECOVERED repro 0/{repro_runs}]"
-            print(f"[FAIL] {tc_id} ({duration}s){repro_tag} — {error_msg}")
+            if args.mode == "repro":
+                print(f"[BASELINE CONFIRMED - FAIL] {tc_id} ({duration}s) — {error_msg}")
+            else:
+                repro_tag = ""
+                if repro_runs > 0:
+                    if repro_status == "confirmed":
+                        repro_tag = f" [repro {repro_failures}/{repro_runs}]"
+                    elif repro_status == "flaky":
+                        repro_tag = f" [FLAKY repro {repro_failures}/{repro_runs}]"
+                    else:
+                        repro_tag = f" [RECOVERED repro 0/{repro_runs}]"
+                print(f"[FAIL] {tc_id} ({duration}s){repro_tag} — {error_msg}")
 
         entry = {
             "tc_id": tc_id,
@@ -268,13 +300,20 @@ def main() -> int:
         results.append(entry)
 
     total_duration = round(time.monotonic() - suite_start, 1)
+    default_plan = (
+        f"e2e/issues/{args.issue}/ISSUE-VERIFY.md"
+        if is_issue
+        else f"e2e/{args.feature}/QC-TEST-PLAN.md"
+    )
     plan_rel = (
         str(spec_path.relative_to(WORKSPACE_ROOT))
         if spec_path and spec_path.is_relative_to(WORKSPACE_ROOT)
-        else (str(spec_path) if spec_path else f"e2e/{args.feature}/QC-TEST-PLAN.md")
+        else (str(spec_path) if spec_path else default_plan)
     )
     payload = {
-        "feature": args.feature,
+        "feature": target_slug if not is_issue else "",
+        "issue_id": args.issue or "",
+        "mode": args.mode,
         "platform": args.platform,
         "device": args.device or "default",
         "plan_path": plan_rel,
@@ -296,6 +335,12 @@ def main() -> int:
     failed_ids = [r["tc_id"] for r in results if r["status"] != "PASS"]
     fail_note = f" ({', '.join(failed_ids)})" if failed_ids else ""
     print("-" * 60)
+    if args.mode == "repro":
+        print(
+            f"REPRO MODE — CONFIRMED FAIL: {fail_count} | UNEXPECTED PASS: {pass_count} | "
+            f"Duration: {total_duration}s | Results: {results_path.relative_to(WORKSPACE_ROOT)}"
+        )
+        return 0 if pass_count == 0 and fail_count > 0 else 1
     print(
         f"PASS: {pass_count} | FAIL: {fail_count}{fail_note} | "
         f"Duration: {total_duration}s | Results: {results_path.relative_to(WORKSPACE_ROOT)}"

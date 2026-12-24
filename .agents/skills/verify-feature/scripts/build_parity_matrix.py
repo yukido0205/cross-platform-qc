@@ -424,7 +424,7 @@ def render_parity_matrix(
         callout_lines = [
             f"> [!NOTE]",
             f"> **Single-Platform Mode ({tested_name} only — {pending_name} Pending).** Shared spec `{plan_ws}` is frozen and ready for {pending_name} (no need to rewrite test cases). Once {pending_name} finishes, pair both results with:",
-            f"> `python3 .agents/skills/cross-platform-qc/scripts/build_parity_matrix.py --plan {plan_ws} {existing_flag} {existing_res_ws} {missing_flag} result/{feature}/<run-id-2>/{'ios' if has_android else 'android'}/results.json --out result/{feature}/<run-id-2>/PARITY-MATRIX.md --issues-dir issues/{feature} --overwrite-issues`",
+            f"> `python3 .agents/skills/verify-feature/scripts/build_parity_matrix.py --plan {plan_ws} {existing_flag} {existing_res_ws} {missing_flag} result/{feature}/<run-id-2>/{'ios' if has_android else 'android'}/results.json --out result/{feature}/<run-id-2>/PARITY-MATRIX.md --issues-dir issues/{feature} --overwrite-issues`",
         ]
     else:
         summary_rows = [
@@ -636,6 +636,80 @@ def render_living_docs(
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
 
+    # Build AC Coverage Map when @AC-XX tags are present
+    ac_tag_re = re.compile(r"^@AC-\d+$", re.IGNORECASE)
+    ac_order: List[str] = []
+    by_ac: Dict[str, List[TestCaseSpec]] = {}
+    for spec in doc.specs:
+        for tag in spec.tags:
+            if ac_tag_re.match(tag):
+                ac_key = tag.upper().lstrip("@")
+                if ac_key not in by_ac:
+                    ac_order.append(ac_key)
+                    by_ac[ac_key] = []
+                if spec not in by_ac[ac_key]:
+                    by_ac[ac_key].append(spec)
+
+    ac_coverage_block: List[str] = []
+    if ac_order:
+        ac_rows: List[str] = []
+        for ac_key in sorted(ac_order, key=lambda x: int(x.split("-")[1])):
+            ac_specs = by_ac[ac_key]
+            tc_list = ", ".join(f"`{s.tc_id}`" for s in ac_specs)
+            verdicts = [
+                classify_case(
+                    android_map.get(s.tc_id) if has_android else None,
+                    ios_map.get(s.tc_id) if has_ios else None,
+                    has_android=has_android,
+                    has_ios=has_ios,
+                )[0]
+                for s in ac_specs
+            ]
+            if any(v in {"Both Fail", "Platform Divergence", "Android Fail (Pending iOS)", "iOS Fail (Pending Android)"} for v in verdicts):
+                ac_status = "❌ Issue Found"
+            elif any(v == "Blocked" for v in verdicts):
+                ac_status = "⚠️ Partial / Blocked"
+            elif is_single_platform:
+                ac_status = f"✅ Covered (Pending {'iOS' if has_android else 'Android'})"
+            else:
+                ac_status = "✅ Covered (Pending Visual Check)"
+            ac_rows.append(f"| `{ac_key}` | {tc_list} | {len(ac_specs)} | {ac_status} |")
+        ac_coverage_block = [
+            "## AC Coverage Map",
+            "",
+            "| AC ID | Mapped Scenarios | Count | Status |",
+            "| :--- | :--- | :---: | :--- |",
+            *ac_rows,
+            "",
+        ]
+
+    # Build State & Risk Tag Coverage summary
+    coverage_tags = [
+        ("@State-Loading", "Loading State"),
+        ("@State-Content", "Content State"),
+        ("@State-Empty", "Empty State"),
+        ("@State-Error", "Error State"),
+        ("@E2E-Fault", "Fault Injection"),
+        ("@E2E-Stress", "Concurrency / Stress"),
+        ("@Integration", "Integration / Compatibility"),
+        ("@Unit-Test-Delegated", "Delegated to Unit Tests"),
+    ]
+    cov_rows: List[str] = []
+    for tag_key, label in coverage_tags:
+        matched = [s.tc_id for s in doc.specs if any(t.lower() == tag_key.lower() for t in s.tags)]
+        if matched:
+            cov_rows.append(f"| {label} (`{tag_key}`) | {len(matched)} | {', '.join(f'`{t}`' for t in matched)} |")
+    risk_coverage_block: List[str] = []
+    if cov_rows:
+        risk_coverage_block = [
+            "## State & Risk Coverage",
+            "",
+            "| Dimension | Scenarios | Mapped TCs |",
+            "| :--- | :---: | :--- |",
+            *cov_rows,
+            "",
+        ]
+
     return "\n".join(
         [
             f"# Living Documentation — {doc.feature_name}",
@@ -648,6 +722,8 @@ def render_living_docs(
             f"- **Android Device**: {android_dev_line}",
             f"- **iOS Device**: {ios_dev_line}",
             "",
+            *ac_coverage_block,
+            *risk_coverage_block,
             "## Coverage by Business Rule",
             "",
             *table_header,
@@ -773,6 +849,8 @@ def write_issue_stubs(
             "```bash",
             *verify_cmds,
             "```",
+            "",
+            "> **Full Post-Fix Verification (Baseline + Variants + Targeted Regression + Lock-in):** Invoke the `verify-issue` skill with this ticket after the fix build is ready.",
         ]
 
         content = "\n".join(

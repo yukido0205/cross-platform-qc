@@ -1,10 +1,10 @@
 ---
 name: maestro-flow-author
 description: >-
-  Standalone black-box Maestro authoring skill for cross-platform-qc (Android & iOS).
+  Standalone black-box Maestro authoring skill for `verify-feature` and `verify-issue` (Android & iOS).
   Proves test cases live via Maestro MCP (inspect_screen + run) without reading
   app source code, records random overlays in maestro/<Platform>/_shared/popups.json,
-  freezes standalone tc-NN-<slug>.yaml flows, and validates them statically.
+  freezes standalone tc-NN-<slug>.yaml / bv-NN-<slug>.yaml flows, and validates them statically.
 ---
 
 # Maestro Flow Author (Standalone Black-Box QC — Android & iOS)
@@ -18,13 +18,16 @@ maestro/
 ├── common/                        # Cross-platform helpers & run_suite.py
 ├── Android/
 │   ├── _shared/                   # popups.json, _nav/, _setup-*.yaml, _reset-*.yaml
-│   └── <feature>/                 # tc-01-<slug>.yaml, tc-02-<slug>.yaml, ...
+│   ├── _issues/<issue-id>/        # verify-issue flows (bv-01-repro-*.yaml, bv-02-variant-*.yaml)
+│   └── <feature>/                 # verify-feature flows (tc-01-<slug>.yaml, ...)
 └── iOS/
     ├── _shared/                   # popups.json, _nav/, _setup-*.yaml, _reset-*.yaml
-    └── <feature>/                 # tc-01-<slug>.yaml, tc-02-<slug>.yaml, ...
+    ├── _issues/<issue-id>/        # verify-issue flows (bv-01-repro-*.yaml, bv-02-variant-*.yaml)
+    └── <feature>/                 # verify-feature flows (tc-01-<slug>.yaml, ...)
 ```
 
-- Test flow filenames: `tc-NN-<slug>.yaml` (matches immutable `TC-NN` IDs in `e2e/<feature>/QC-TEST-PLAN.md`). `ac-NN-<slug>.yaml` is also accepted by `validate-flow.py`.
+- Feature flow filenames: `tc-NN-<slug>.yaml` (matches immutable `@TC-NN` IDs in `e2e/<feature>/<feature>.feature`).
+- Issue/Bug flow filenames: `bv-NN-<slug>.yaml` (matches `BV-01` repro + `BV-02..BV-k` variants in `e2e/issues/<issue-id>/ISSUE-VERIFY.md`). `ac-NN-<slug>.yaml` is also accepted by `validate-flow.py`.
 - Helper filenames: start with `_` (`_nav-*.yaml`, `_setup-*.yaml`, `_reset-*.yaml`).
 
 ## Workflow (Prove-First → Freeze-After)

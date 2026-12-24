@@ -1,39 +1,52 @@
 # Cross-Platform QC — Workspace Rules
 
-This workspace is a **standalone** black-box Cross-Platform Parity QC environment (Android vs iOS) powered by Maestro, with vendored `cross-platform-qc`, `maestro-flow-author`, and `maestro-flow-runner` skills.
+This workspace is a **standalone, strict black-box** Cross-Platform QC environment (Android vs iOS) powered by Maestro, with **two clearly separated top-level workflows** sharing the Maestro authoring/runner engine and a `<20ms` PreToolUse mechanical guard:
+
+- **`verify-feature`** (Check New Feature — *Compare & Break*): Shift-Left BDD, Lean Discovery (`Screen Map`, optional `FIGMA-CACHE.md`, `Assumption in Force`, UI State Matrix, Edge Case Checklist, Slice-by-Slice authoring for large Epics), AC Coverage Map (`@AC-xx`), Living Documentation, and 1-to-1 Cross-Platform Parity Matrix.
+- **`verify-issue`** (Verify Bug / Issue Fix — *Investigate & Lock-In*): Strict black-box bug verification using Baseline Confirmation (`FAIL → PASS` or explicit `SOFT_BASELINE`), Direct Fix (+ 2x clean stability pass for crash/flaky bugs), Fix-Shape Probes for Bug Variants, 3-Tier Targeted Regression (0-token Blast Radius first), `ISSUE-VERIFICATION-REPORT.md`, and Regression Lock-In (`@Regression @Issue-<id>`).
+- **Shared Execution Engine**: `maestro-flow-author` (`Prove-First → Freeze-After`), `maestro-flow-runner` (`run_suite.py` 0-token batch + platform runners), and `.agents/hooks/pre-tool-guard.py` (mechanical `<20ms` PreToolUse guard).
+
+## Workflow Routing Rule (Never Mix Workflows)
+
+| Task Type | Use Skill | Never Do |
+| :--- | :--- | :--- |
+| **New Feature / Epic** (PRD + Figma → full AC & State Matrix) | **`verify-feature`** | Do not run ad-hoc spot checks without State Matrix (`Loading/Content/Empty/Error`) & AC Coverage. |
+| **Bug Fix / Defect / `issues/` Ticket** (Before→After + Variants + Blast Radius) | **`verify-issue`** | Do not run heavy Feature Discovery for a single bug, and never mark `PASS` without Baseline disclosure, Variants, and Targeted Regression. |
 
 ## Workspace Directory Contract
 
-Every file and folder created by the Orchestrator or the Android/iOS QC subagents MUST be stored inside `<WORKSPACE_ROOT>/` according to this contract:
+Every file and folder created by the Orchestrator or Android/iOS QC subagents MUST be stored inside `<WORKSPACE_ROOT>/` according to this contract:
 
 | Directory | Responsibility | Owner |
 | :--- | :--- | :--- |
-| `.agents/skills/cross-platform-qc/` | Orchestrator skill, BDD templates, `bdd_parser.py`, `validate_feature.py`, `build_parity_matrix.py` | Shared |
+| `.agents/hooks.json` & `.agents/hooks/pre-tool-guard.py` | `<20ms`, 0-token PreToolUse mechanical guardrails (containment, strict black-box, Maestro static gate, command safety) | Shared |
+| `.agents/skills/verify-feature/` | New Feature orchestrator skill, Discovery/Edge-Case/BDD templates, `bdd_parser.py`, `validate_feature.py`, `build_parity_matrix.py` | Shared |
+| `.agents/skills/verify-issue/` | Bug/Issue verification skill, `ISSUE-VERIFY.md` template, subagent contracts, `build_bug_report.py` | Shared |
 | `.agents/skills/maestro-flow-author/` | Standalone black-box Prove-First → Freeze-After skill (`validate-flow.py`, `flow_portability.py`, `extract-acceptance.sh`) | Shared |
 | `.agents/skills/maestro-flow-runner/` | Standalone Android & iOS runner scripts (`android/`, `ios/`), `maestro-mcp-wrapper.py`, `token-usage.py` | Shared |
-| `e2e/<feature>/DISCOVERY.md` | Optional Phase 0 Three Amigos Example Mapping & Ubiquitous Language Glossary | Orchestrator (Phase 0) |
-| `e2e/<feature>/<feature>.feature` | Primary BDD Single Source of Truth (Gherkin `@TC-01`..`@TC-N`); legacy `QC-TEST-PLAN.md` also supported | Orchestrator (Phase 1) |
-| `e2e/token-usage/<feature>/<run-id>/` | Per-platform token usage & cost logs (`android.json`, `ios.json`, `summary.md`) | Android/iOS QC subagents, Orchestrator |
-| `maestro/common/` | Cross-platform shared helpers, env conventions, `run_suite.py` (`--only`, `--tag`) | Orchestrator / Shared |
-| `maestro/Android/<feature>/` | Android Maestro flows (`tc-01-<slug>.yaml`, ...) | Android QC subagent (Phase 2) |
-| `maestro/Android/_shared/` | Android-only helpers (`popups.json`, `_nav/`, `_setup-*.yaml`, `_reset-*.yaml`) | Android QC subagent (Phase 2) |
-| `maestro/iOS/<feature>/` | iOS Maestro flows (`tc-01-<slug>.yaml`, ...) | iOS QC subagent (Phase 2) |
-| `maestro/iOS/_shared/` | iOS-only helpers (`popups.json`, `_nav/`, `_setup-*.yaml`, `_reset-*.yaml`) | iOS QC subagent (Phase 2) |
-| `result/<feature>/<run-id>/android/` | Android `results.json`, `screenshots/TC-XX.png`, `logs/`, `digests/` | Android QC subagent (Phase 2) |
-| `result/<feature>/<run-id>/ios/` | iOS `results.json`, `screenshots/TC-XX.png`, `logs/`, `digests/` | iOS QC subagent (Phase 2) |
-| `result/<feature>/<run-id>/PARITY-MATRIX.md` | 1-to-1 cross-platform parity comparison report | Orchestrator (Phase 3) |
-| `result/<feature>/<run-id>/LIVING-DOCS.md` | BDD Living Documentation with Android/iOS verdicts per Rule & Scenario | Orchestrator (Phase 3) |
-| `issues/<feature>/` | Defect and Platform Divergence reports ready for issue tracker | Orchestrator (Phase 3) |
+| `e2e/<feature>/DISCOVERY.md` & `FIGMA-CACHE.md` | `verify-feature` Phase 0 Lean Discovery, Screen Map, State Matrix, Integration Points, optional Figma cache | Orchestrator |
+| `e2e/<feature>/<feature>.feature` | `verify-feature` Single Source of Truth (Gherkin `@TC-01..@TC-N`, `@AC-xx`); legacy `QC-TEST-PLAN.md` supported | Orchestrator |
+| `e2e/issues/<issue-id>/ISSUE-VERIFY.md` | `verify-issue` single resumable state file (Track, Baseline, Fix-Shape Probes, 3-Tier Matrix, Loop Log) | Orchestrator |
+| `e2e/token-usage/<feature>/<run-id>/` & `e2e/token-usage/issues/<issue-id>/<run-id>/` | Per-platform token usage & cost logs (`android.json`, `ios.json`, `summary.md`) | Android/iOS QC agents, Orchestrator |
+| `maestro/common/` | Cross-platform shared helpers & `run_suite.py` (`--feature`, `--issue`, `--mode verify\|repro`, `--only`, `--tag`) | Orchestrator / Shared |
+| `maestro/<Platform>/_shared/` | Platform-only helpers (`popups.json`, `_nav/`, `_setup-*.yaml`, `_reset-*.yaml`) | Android/iOS QC agents |
+| `maestro/<Platform>/<feature>/` | `verify-feature` Maestro flows (`tc-01-<slug>.yaml`, ...) + locked-in `@Regression` flows | Android/iOS QC agents |
+| `maestro/<Platform>/_issues/<issue-id>/` | `verify-issue` Maestro flows (`bv-01-repro-*.yaml`, `bv-02-variant-*.yaml`, ...) | Android/iOS QC agents |
+| `result/<feature>/<run-id>/` | `verify-feature` `android/`, `ios/`, `PARITY-MATRIX.md`, `LIVING-DOCS.md` | Android/iOS QC agents, Orchestrator |
+| `result/issues/<issue-id>/<run-id>/` | `verify-issue` `baseline/`, `post-fix/`, `ISSUE-VERIFICATION-REPORT.md` | Android/iOS QC agents, Orchestrator |
+| `issues/<feature>/` | Defect and Platform Divergence reports ready for issue tracker (hand-off input to `verify-issue`) | Orchestrator |
 
 ## Non-Negotiable Rules
 
-1. **Strict Workspace Containment**: All files and folders generated by the Android and iOS QC subagents (flows, popup registries, nav helpers, screenshots, execution logs, failure digests, token usage logs, and reports) MUST be written strictly inside `<WORKSPACE_ROOT>/` following the table above. NEVER write to app repositories, external `<work>/` folders, `/tmp`, or parent directories (the only exception is an explicit user-requested shared mirror of `<feature>.feature` or `QC-TEST-PLAN.md`).
-2. **Strict Black-Box Testing**: Never read Android or iOS application source code when authoring BDD Discovery/Specs or executing QC flows. Derive expectations strictly from PRD, Figma, and Specs; discover UI selectors at runtime via Maestro `inspect_screen`.
-3. **Immutable Test Case IDs**: `@TC-01`, `@TC-02`, ..., `@TC-N` in `<feature>.feature` (including `Examples` `tc_id` rows) or `TC-01..TC-N` in `QC-TEST-PLAN.md` are the contract. Subagents MUST NOT rename, renumber, split, merge, or omit any `TC-xx`.
+1. **Strict Workspace Containment**: All files and folders generated by Orchestrator or Android/iOS QC subagents MUST be written strictly inside `<WORKSPACE_ROOT>/` following the table above. NEVER write to app repositories, external `<work>/` folders, `/tmp`, or parent directories (enforced mechanically by `.agents/hooks/pre-tool-guard.py`).
+2. **Strict Black-Box Testing (Both Workflows)**: Never read Android or iOS application source code (`*.kt`, `*.swift`, `*.java`, `build.gradle*`, `Podfile`, etc.) during either `verify-feature` or `verify-issue` (enforced mechanically by `.agents/hooks/pre-tool-guard.py`). Derive expectations strictly from PRD, Figma, bug tickets, optional Dev `PLAN.md` §§ 1–3 only (never `CONTRACT.md`), and user/dev behavioral summaries; discover UI selectors at runtime via Maestro `inspect_screen`.
+3. **Immutable Test Case IDs**: `@TC-01..@TC-N` in `<feature>.feature` (including `Examples` `tc_id` rows) and `BV-01..BV-k` in `ISSUE-VERIFY.md` are contracts. Agents MUST NOT rename, renumber, split, merge, or omit any ID.
 4. **Platform Isolation & Execution Mode**:
-   - **Parallel Mode (Android + iOS together)**: Spawn 2 parallel subagents (`Android Parity QC` and `iOS Parity QC`). The Android QC subagent writes ONLY to `maestro/Android/`, `result/<feature>/<run-id>/android/`, and `e2e/token-usage/<feature>/<run-id>/android.json`. The iOS QC subagent writes ONLY to `maestro/iOS/`, `result/<feature>/<run-id>/ios/`, and `e2e/token-usage/<feature>/<run-id>/ios.json`. Neither subagent reads the other platform's outputs.
-   - **Single-Platform / Staged Mode (Android-only OR iOS-only)**: **DO NOT spawn a subagent.** The main agent executes that single platform directly (still writing ONLY to that platform's paths and never reading the other platform's folders during execution). Platform 1 creates the shared, platform-agnostic `e2e/<feature>/<feature>.feature`; Platform 2 reuses it verbatim without rewriting test cases and pairs its results with Platform 1's `results.json` in Phase 3.
-5. **Evidence & Token Tracking Required**: Every `TC-xx` result must include `status` (`PASS` | `FAIL` | `BLOCKED`), concrete `observed` text/values/behavior from the live screen, and a `screenshot` path. Every run must also log platform token usage under `e2e/token-usage/<feature>/<run-id>/`.
-6. **Same-Pass Still Needs Parity Check**: Two `PASS` statuses do not guarantee parity. Step 3 must compare `observed` data and screenshots side-by-side to catch subtle copy, layout, state, or behavior divergence.
-7. **Quick Verify Hint in Every Issue**: Every issue logged under `issues/<feature>/` MUST include a `### Quick Verify (0 tokens)` section with the exact `python3 maestro/common/run_suite.py --feature <feature> --platform <android|ios> --only <TC-xx>` command so fixes can be re-verified directly in Terminal without spending agent tokens.
-8. **Fail Accuracy Verification & 2x Reproduction**: Every `TC-xx` marked `FAIL` MUST first be verified for accuracy (rule out random overlays, wrong/stale selectors via `inspect_screen`, and unmet preconditions; confirm observed behavior contradicts PRD/Figma) and **reproduced independently 2 consecutive times** from a clean app state (`stopApp: true`). Record `"repro_runs": 2` and `"repro_failures": <0..2>` in `results.json`; `build_parity_matrix.py` enforces `repro_runs >= 2` for every `FAIL` entry.
+   - **Parallel Mode (Android + iOS together)**: Spawn 2 parallel subagents (`Android` + `iOS`). Android writes ONLY to Android paths; iOS writes ONLY to iOS paths. Neither reads the other platform's outputs.
+   - **Single-Platform / Staged Mode (Android-only OR iOS-only)**: **DO NOT spawn a subagent.** The main agent executes that single platform directly. In `verify-feature`, Platform 1 creates the platform-agnostic `<feature>.feature`; Platform 2 reuses it verbatim and pairs its `results.json` with Platform 1 in Phase 3.
+5. **Evidence & Token Tracking Required**: Every `TC-xx` / `BV-xx` result MUST include `status` (`PASS` | `FAIL` | `BLOCKED`), concrete `observed` text/values/behavior from the live screen, and a `screenshot` path. Every run logs token usage under `e2e/token-usage/`.
+6. **Same-Pass Still Needs Parity Check**: Two `PASS` statuses do not guarantee parity. Always compare `observed` data and screenshots side-by-side to catch subtle copy, layout, state, or behavior divergence.
+7. **Quick Verify Hint & `verify-issue` Hand-Off**: Every issue logged under `issues/<feature>/` MUST include `### Quick Verify (0 tokens)` (`python3 maestro/common/run_suite.py --feature <feature> --platform <android|ios> --only <TC-xx>`) and point to `verify-issue` for full post-fix verification.
+8. **Fail Accuracy Verification, 2x Reproduction & Baseline Gate**:
+   - Every `TC-xx` or `BV-xx` marked `FAIL` MUST be verified for accuracy (rule out overlays, stale selectors, unmet preconditions) and **reproduced independently 2 consecutive times** from a clean app state (`stopApp: true`, `repro_runs >= 2`).
+   - In `verify-issue`, every report MUST disclose `baseline.status` (`VERIFIED_FAIL`, `TICKET_EVIDENCE_ONLY`, or `UNVERIFIED_NO_PREFIX_BUILD`), run Bug Variants (Fix-Shape Probes), run Targeted Regression around the Blast Radius, and require **2x clean stability passes** (`stability_runs >= 2`) for crash/flaky bugs.
