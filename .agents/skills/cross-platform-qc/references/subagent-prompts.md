@@ -1,6 +1,10 @@
 # Subagent Prompt Templates & Output Contract (Step 2)
 
-Dispatch BOTH the Android QC subagent and the iOS QC subagent in parallel in the same turn using `invoke_subagent` (`TypeName: "self"`, no external agent definitions required). Replace `<WORKSPACE_ROOT>` with the absolute path to this repository.
+> **Execution Mode Rule:**
+> - **Parallel Mode (Android + iOS together):** Dispatch BOTH the Android QC subagent and the iOS QC subagent in parallel in the same turn using `invoke_subagent` (`TypeName: "self"`, no external agent definitions required).
+> - **Single-Platform Mode (Android-only OR iOS-only):** **DO NOT call `invoke_subagent`.** The main agent executes the single platform directly using the exact same checklist, containment paths, and output contracts below.
+
+Replace `<WORKSPACE_ROOT>` with the absolute path to this repository.
 
 ## Standardized `results.json` Schema
 
@@ -25,6 +29,16 @@ Both agents MUST write their final machine-readable results inside `<WORKSPACE_R
       "screenshot": "result/<feature>/<run-id>/android/screenshots/TC-01.png",
       "flow": "maestro/Android/<feature>/tc-01-<slug>.yaml",
       "notes": ""
+    },
+    {
+      "tc_id": "TC-02",
+      "status": "FAIL",
+      "observed": "Error banner displays 'Something went wrong' instead of Figma copy 'Unable to save item'.",
+      "screenshot": "result/<feature>/<run-id>/android/screenshots/TC-02.png",
+      "flow": "maestro/Android/<feature>/tc-02-<slug>.yaml",
+      "repro_runs": 2,
+      "repro_failures": 2,
+      "notes": "Verified against PRD/Figma (not a selector/overlay issue). Reproduced 2/2 times from clean app state."
     }
   ]
 }
@@ -36,7 +50,8 @@ Both agents MUST write their final machine-readable results inside `<WORKSPACE_R
 - `observed`: **Required even on PASS.** Record exact visible text, numbers, labels, states, and behavior seen on screen so Step 3 can detect copy/layout/behavior divergence.
 - `screenshot`: Path relative to workspace root (`result/<feature>/<run-id>/<platform>/screenshots/TC-XX.png`). Must exist on disk for every `PASS` and `FAIL` case.
 - `flow`: Path to the frozen Maestro YAML flow (`maestro/<Platform>/<feature>/tc-XX-<slug>.yaml`).
-- `notes`: Failure reason, toast/error text, or blocker detail (empty string `""` on clean PASS).
+- `repro_runs` & `repro_failures`: **Required for every `FAIL` case** (`repro_runs >= 2`). After verifying the failure is genuine (not an overlay, wrong selector, or unmet precondition), reproduce the exact `TC-xx` **2 independent consecutive times** from a clean app state (`stopApp: true`) and record `repro_runs: 2` and `repro_failures: <0..2>`.
+- `notes`: Failure reason, toast/error text, reproduction/flakiness detail, or blocker detail (empty string `""` on clean PASS).
 
 ---
 
@@ -97,7 +112,8 @@ STRICT RULES:
 3. IMMUTABLE IDs: Execute EVERY `TC-xx` in the Master Spec (including every `Scenario Outline` `Examples` row `tc_id` and shared `Background` preconditions). Do NOT rename, renumber, split, merge, or skip any `TC-xx`.
 4. PLATFORM ISOLATION: Write ONLY to the Android paths listed above. Do NOT read or touch `maestro/iOS/`, `result/.../ios/`, or `e2e/token-usage/.../ios.json`.
 5. FLOW AUTHORING & EVIDENCE: For each `TC-xx`, prove live via Maestro MCP, save standalone flow `tc-XX-<slug>.yaml` with a `# Spec: @TC-XX — <Scenario title>` header comment, capture screenshot `TC-XX.png`, and record exact observed text, numbers, states, and behavior (even when PASS).
-6. OUTPUT CONTRACTS: Write valid JSON matching the schemas in `.agents/skills/cross-platform-qc/references/subagent-prompts.md` to both `results.json` and `e2e/token-usage/<feature>/<run-id>/android.json`.
+6. FAIL ACCURACY & 2x REPRODUCTION: For EVERY `TC-xx` that fails, first verify accuracy (rule out random overlay, wrong/stale selector via `inspect_screen`, or unmet precondition; confirm actual behavior contradicts PRD/Figma), then independently reproduce the failing `TC-xx` 2 consecutive times from a clean app state (`stopApp: true`) and record `"repro_runs": 2` and `"repro_failures": <0..2>` in `results.json`.
+7. OUTPUT CONTRACTS: Write valid JSON matching the schemas in `.agents/skills/cross-platform-qc/references/subagent-prompts.md` to both `results.json` and `e2e/token-usage/<feature>/<run-id>/android.json`.
 
 Return a concise summary with counts (PASS / FAIL / BLOCKED), confirm the `results.json` and `android.json` token-usage paths, and list all files you created.
 ```
@@ -134,7 +150,8 @@ STRICT RULES:
 3. IMMUTABLE IDs: Execute EVERY `TC-xx` in the Master Spec (including every `Scenario Outline` `Examples` row `tc_id` and shared `Background` preconditions). Do NOT rename, renumber, split, merge, or skip any `TC-xx`.
 4. PLATFORM ISOLATION: Write ONLY to the iOS paths listed above. Do NOT read or touch `maestro/Android/`, `result/.../android/`, or `e2e/token-usage/.../android.json`.
 5. FLOW AUTHORING & EVIDENCE: For each `TC-xx`, prove live via Maestro MCP, save standalone flow `tc-XX-<slug>.yaml` with a `# Spec: @TC-XX — <Scenario title>` header comment, capture screenshot `TC-XX.png`, and record exact observed text, numbers, states, and behavior (even when PASS).
-6. OUTPUT CONTRACTS: Write valid JSON matching the schemas in `.agents/skills/cross-platform-qc/references/subagent-prompts.md` to both `results.json` and `e2e/token-usage/<feature>/<run-id>/ios.json`.
+6. FAIL ACCURACY & 2x REPRODUCTION: For EVERY `TC-xx` that fails, first verify accuracy (rule out random overlay, wrong/stale selector via `inspect_screen`, or unmet precondition; confirm actual behavior contradicts PRD/Figma), then independently reproduce the failing `TC-xx` 2 consecutive times from a clean app state (`stopApp: true`) and record `"repro_runs": 2` and `"repro_failures": <0..2>` in `results.json`.
+7. OUTPUT CONTRACTS: Write valid JSON matching the schemas in `.agents/skills/cross-platform-qc/references/subagent-prompts.md` to both `results.json` and `e2e/token-usage/<feature>/<run-id>/ios.json`.
 
 Return a concise summary with counts (PASS / FAIL / BLOCKED), confirm the `results.json` and `ios.json` token-usage paths, and list all files you created.
 ```

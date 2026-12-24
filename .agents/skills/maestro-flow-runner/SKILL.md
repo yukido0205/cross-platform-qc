@@ -15,7 +15,7 @@ Self-contained execution skill for `cross-platform-qc`. Runs standalone against 
 
 | Use Case | Command |
 | :--- | :--- |
-| **Quick parity verify / re-run (0 tokens)** | `python3 maestro/common/run_suite.py --feature <feature> --platform <android\|ios> [--only TC-01,TC-02] [--screenshots all\|fail]` |
+| **Quick parity verify / re-run (0 tokens)** | `python3 maestro/common/run_suite.py --feature <feature> --platform <android\|ios> [--only TC-01,TC-02] [--repro-on-fail 2] [--screenshots all\|fail]` |
 | **Android full suite runner** (emulator mutex, overlay recovery, logcat digest) | `python3 .agents/skills/maestro-flow-runner/scripts/android/suite-runner.py <target> [options]` |
 | **iOS full suite runner** (sim lease, Terminal monitor, overlay recovery, unified log digest) | `python3 .agents/skills/maestro-flow-runner/scripts/ios/suite-runner.py <target> [options]` |
 | **Android layout/color check vs Figma (dp)** | `python3 .agents/skills/maestro-flow-runner/scripts/android/device.py check <spec.tsv>` |
@@ -30,8 +30,8 @@ Self-contained execution skill for `cross-platform-qc`. Runs standalone against 
 3. **1-Read Debug Budget**: On failure, read the single failure digest first (`debug/digest_*.md` or `result/<feature>/<run-id>/<platform>/logs/TC-XX.log`) before inspecting raw dumps or calling MCP.
    - `BLOCKED_BY_OVERLAY`: dismiss once via MCP, add a safe rule to `maestro/<Platform>/_shared/popups.json`, and re-run with `--resume --no-reset`.
    - `SELECTOR_NOT_FOUND`: fix selector from digest/live inspect and re-run only the failed TC.
-   - `ASSERTION_FAILED` / `APP_CRASH`: log defect using [issue-report-template.md](issue-report-template.md).
-4. **Evidence Required**: Every `TC-xx` in `results.json` must record `status` (`PASS` | `FAIL` | `BLOCKED`), concrete `observed` behavior/text, and a `screenshot` path.
+   - `ASSERTION_FAILED` / `APP_CRASH`: **verify accuracy** against PRD/Figma (rule out stale selector/precondition), then **reproduce independently 2 consecutive times** from a clean app state (`run_suite.py` does this automatically via `--repro-on-fail 2`) before logging a defect using [issue-report-template.md](issue-report-template.md).
+4. **Evidence & 2x Repro Required**: Every `TC-xx` in `results.json` must record `status` (`PASS` | `FAIL` | `BLOCKED`), concrete `observed` behavior/text, and a `screenshot` path. Every `FAIL` entry MUST also include `repro_runs` (`>= 2`) and `repro_failures` (`0..repro_runs`).
 
 ## References
 

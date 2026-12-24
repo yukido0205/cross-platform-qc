@@ -95,6 +95,28 @@ def capture_screenshot(platform: str, device: Optional[str], out_path: Path) -> 
     return False
 
 
+def run_maestro_once(cmd: list[str], timeout: int) -> tuple[str, str, str, float]:
+    t0 = time.monotonic()
+    error_msg = ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        status = "PASS" if proc.returncode == 0 else "FAIL"
+        if status == "FAIL":
+            error_msg = extract_error_line(combined)
+    except subprocess.TimeoutExpired as exc:
+        combined = f"TIMEOUT after {timeout}s\n{exc.stdout or ''}\n{exc.stderr or ''}"
+        status = "FAIL"
+        error_msg = f"TIMEOUT after {timeout}s"
+    duration = round(time.monotonic() - t0, 1)
+    return status, combined, error_msg, duration
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Maestro TC suite in batch mode.")
     parser.add_argument("--feature", required=True, help="Feature folder name, e.g. checkout")
@@ -106,6 +128,7 @@ def main() -> int:
     parser.add_argument("--spec", default=None, help="Optional path to .feature or QC-TEST-PLAN.md (default: auto-detect under e2e/<feature>/)")
     parser.add_argument("--screenshots", choices=["none", "fail", "all"], default="fail", help="When to capture screenshots")
     parser.add_argument("--timeout", type=int, default=180, help="Per-flow timeout in seconds (default: 180)")
+    parser.add_argument("--repro-on-fail", type=int, default=2, help="Independent clean reproduction runs when a flow fails (default: 2; 0 to disable)")
     parser.add_argument("--env", action="append", default=[], help="Extra Maestro env var KEY=VAL (repeatable)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned flows without executing Maestro")
     args = parser.parse_args()
@@ -179,28 +202,12 @@ def main() -> int:
         for kv in args.env:
             cmd += ["-e", kv]
 
-        t0 = time.monotonic()
-        error_msg = ""
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=args.timeout,
-            )
-            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-            status = "PASS" if proc.returncode == 0 else "FAIL"
-            if status == "FAIL":
-                error_msg = extract_error_line(combined)
-        except subprocess.TimeoutExpired as exc:
-            combined = f"TIMEOUT after {args.timeout}s\n{exc.stdout or ''}\n{exc.stderr or ''}"
-            status = "FAIL"
-            error_msg = f"TIMEOUT after {args.timeout}s"
+            status, combined, error_msg, duration = run_maestro_once(cmd, args.timeout)
         except FileNotFoundError:
             print(f"ERROR: Maestro binary not found: {maestro_bin}", file=sys.stderr)
             return 2
 
-        duration = round(time.monotonic() - t0, 1)
         log_file.write_text(combined, encoding="utf-8")
 
         shot_rel = ""
@@ -208,12 +215,41 @@ def main() -> int:
             if capture_screenshot(args.platform, args.device, shot_file):
                 shot_rel = str(shot_file.relative_to(WORKSPACE_ROOT))
 
+        repro_runs = 0
+        repro_failures = 0
+        repro_status = ""
+        repro_logs = []
+
+        if status == "FAIL" and args.repro_on_fail > 0:
+            repro_runs = args.repro_on_fail
+            for idx in range(1, repro_runs + 1):
+                r_status, r_combined, _r_err, _r_dur = run_maestro_once(cmd, args.timeout)
+                r_log = logs_dir / f"{tc_id}.repro{idx}.log"
+                r_log.write_text(r_combined, encoding="utf-8")
+                repro_logs.append(str(r_log.relative_to(WORKSPACE_ROOT)))
+                if r_status == "FAIL":
+                    repro_failures += 1
+            if repro_failures == repro_runs:
+                repro_status = "confirmed"
+            elif repro_failures > 0:
+                repro_status = "flaky"
+            else:
+                repro_status = "recovered"
+
         if status == "PASS":
             pass_count += 1
             print(f"[PASS] {tc_id} ({duration}s)")
         else:
             fail_count += 1
-            print(f"[FAIL] {tc_id} ({duration}s) — {error_msg}")
+            repro_tag = ""
+            if repro_runs > 0:
+                if repro_status == "confirmed":
+                    repro_tag = f" [repro {repro_failures}/{repro_runs}]"
+                elif repro_status == "flaky":
+                    repro_tag = f" [FLAKY repro {repro_failures}/{repro_runs}]"
+                else:
+                    repro_tag = f" [RECOVERED repro 0/{repro_runs}]"
+            print(f"[FAIL] {tc_id} ({duration}s){repro_tag} — {error_msg}")
 
         entry = {
             "tc_id": tc_id,
@@ -224,6 +260,11 @@ def main() -> int:
             "screenshot": shot_rel,
             "observed": "" if status == "PASS" else error_msg,
         }
+        if status == "FAIL" and repro_runs > 0:
+            entry["repro_runs"] = repro_runs
+            entry["repro_failures"] = repro_failures
+            entry["repro_status"] = repro_status
+            entry["repro_logs"] = repro_logs
         results.append(entry)
 
     total_duration = round(time.monotonic() - suite_start, 1)

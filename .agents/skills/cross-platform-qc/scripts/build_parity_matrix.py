@@ -29,6 +29,34 @@ class PlatformResult:
     screenshot: str
     flow: str
     notes: str
+    repro_runs: Optional[int] = None
+    repro_failures: Optional[int] = None
+
+
+def parse_optional_int(val: object) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+def format_repro(res: Optional[PlatformResult]) -> str:
+    if not res or res.status != "FAIL":
+        return ""
+    if res.repro_runs is None:
+        return "Unverified repro"
+    if res.repro_failures is None:
+        return f"Repro runs: {res.repro_runs}"
+    if res.repro_runs >= 2 and res.repro_failures == res.repro_runs:
+        return f"Confirmed ({res.repro_failures}/{res.repro_runs} repros failed)"
+    if 0 < res.repro_failures < res.repro_runs:
+        return f"⚠️ Intermittent ({res.repro_failures}/{res.repro_runs} repros failed)"
+    if res.repro_failures == 0:
+        return f"⚠️ Not reproduced (0/{res.repro_runs} repros failed — possible flake)"
+    return f"{res.repro_failures}/{res.repro_runs} repros failed"
 
 
 def slugify(text: str, max_len: int = 40) -> str:
@@ -59,6 +87,8 @@ def load_platform_results(
         screenshot = str(entry.get("screenshot", "")).strip()
         flow = str(entry.get("flow", "")).strip()
         notes = str(entry.get("notes", "")).strip()
+        repro_runs = parse_optional_int(entry.get("repro_runs"))
+        repro_failures = parse_optional_int(entry.get("repro_failures"))
 
         if not tc_id:
             errors.append(f"[{platform}] Entry missing tc_id in {json_path}")
@@ -70,6 +100,16 @@ def load_platform_results(
             errors.append(f"[{platform}] {tc_id} has invalid status '{status}'")
         if not observed:
             errors.append(f"[{platform}] {tc_id} is missing 'observed' text")
+        if status == "FAIL":
+            if repro_runs is None or repro_runs < 2:
+                errors.append(
+                    f"[{platform}] {tc_id} is FAIL but missing 2x reproduction verification "
+                    f"(repro_runs={repro_runs!r}; expected >= 2)"
+                )
+            elif repro_failures is not None and (repro_failures < 0 or repro_failures > repro_runs):
+                errors.append(
+                    f"[{platform}] {tc_id} has invalid repro_failures={repro_failures} for repro_runs={repro_runs}"
+                )
         if status in {"PASS", "FAIL"}:
             if not screenshot:
                 errors.append(f"[{platform}] {tc_id} is missing 'screenshot' path")
@@ -86,6 +126,8 @@ def load_platform_results(
             screenshot=screenshot,
             flow=flow,
             notes=notes,
+            repro_runs=repro_runs,
+            repro_failures=repro_failures,
         )
 
     expected_set = set(expected_ids)
@@ -99,10 +141,31 @@ def load_platform_results(
 
 
 def classify_case(
-    android: Optional[PlatformResult], ios: Optional[PlatformResult]
+    android: Optional[PlatformResult],
+    ios: Optional[PlatformResult],
+    has_android: bool = True,
+    has_ios: bool = True,
 ) -> Tuple[str, str]:
-    a_status = android.status if android else "MISSING"
-    i_status = ios.status if ios else "MISSING"
+    a_status = android.status if android else ("MISSING" if has_android else "PENDING")
+    i_status = ios.status if ios else ("MISSING" if has_ios else "PENDING")
+
+    if has_android and not has_ios:
+        if a_status == "PASS":
+            return "Pass (Pending iOS)", "Pending iOS verification"
+        if a_status == "FAIL":
+            return "Android Fail (Pending iOS)", "Android deviates from PRD/Figma"
+        if a_status == "BLOCKED":
+            return "Blocked", "Android blocked (iOS pending)"
+        return "Incomplete", "Missing Android result"
+
+    if has_ios and not has_android:
+        if i_status == "PASS":
+            return "Pass (Pending Android)", "Pending Android verification"
+        if i_status == "FAIL":
+            return "iOS Fail (Pending Android)", "iOS deviates from PRD/Figma"
+        if i_status == "BLOCKED":
+            return "Blocked", "iOS blocked (Android pending)"
+        return "Incomplete", "Missing iOS result"
 
     if a_status == "PASS" and i_status == "PASS":
         return "Match (Pending Visual Check)", "None (verify screenshots & copy)"
@@ -120,6 +183,31 @@ def classify_case(
     return "Incomplete", "Missing platform result"
 
 
+def is_issue_verdict(verdict: str) -> bool:
+    return verdict in {
+        "Platform Divergence",
+        "Both Fail",
+        "Android Fail (Pending iOS)",
+        "iOS Fail (Pending Android)",
+    }
+
+
+def format_run_id_display(
+    android_meta: dict,
+    ios_meta: dict,
+    has_android: bool,
+    has_ios: bool,
+    fallback: str,
+) -> str:
+    a_run = android_meta.get("run_id") if has_android else None
+    i_run = ios_meta.get("run_id") if has_ios else None
+    if has_android and has_ios:
+        if a_run and i_run and a_run != i_run:
+            return f"Android `{a_run}` | iOS `{i_run}`"
+        return f"`{a_run or i_run or fallback}`"
+    return f"`{a_run or i_run or fallback}`"
+
+
 def rel_link(from_file: Path, target_str: str, workspace_root: Path) -> str:
     if not target_str:
         return "N/A"
@@ -128,14 +216,34 @@ def rel_link(from_file: Path, target_str: str, workspace_root: Path) -> str:
     return Path(os.path.relpath(resolved, from_file.parent)).as_posix()
 
 
-def load_token_usage(token_dir: Optional[Path]) -> Dict[str, dict]:
-    if not token_dir or not token_dir.exists():
-        return {}
+def load_token_usage(
+    token_dir: Optional[Path],
+    android_token_path: Optional[Path] = None,
+    ios_token_path: Optional[Path] = None,
+    workspace_root: Optional[Path] = None,
+    feature: Optional[str] = None,
+    android_meta: Optional[dict] = None,
+    ios_meta: Optional[dict] = None,
+) -> Dict[str, dict]:
     loaded: Dict[str, dict] = {}
+    explicit = {"android": android_token_path, "ios": ios_token_path}
+    metas = {"android": android_meta or {}, "ios": ios_meta or {}}
+
     for platform in ("android", "ios"):
-        path = token_dir / f"{platform}.json"
-        if path.exists():
-            loaded[platform] = json.loads(path.read_text(encoding="utf-8"))
+        candidates: List[Path] = []
+        if explicit[platform]:
+            candidates.append(explicit[platform].resolve())
+        if token_dir:
+            candidates.append(token_dir / f"{platform}.json")
+        plat_run_id = metas[platform].get("run_id")
+        if workspace_root and feature and plat_run_id:
+            candidates.append(
+                workspace_root / "e2e" / "token-usage" / feature / str(plat_run_id) / f"{platform}.json"
+            )
+        for cand in candidates:
+            if cand.exists():
+                loaded[platform] = json.loads(cand.read_text(encoding="utf-8"))
+                break
     return loaded
 
 
@@ -220,35 +328,51 @@ def render_parity_matrix(
     out_path: Path,
     workspace_root: Path,
     token_data: Dict[str, dict],
+    has_android: bool = True,
+    has_ios: bool = True,
+    android_results_path: Optional[Path] = None,
+    ios_results_path: Optional[Path] = None,
 ) -> Tuple[str, List[Tuple[TestCaseSpec, str, str]]]:
     rows: List[str] = []
     details: List[str] = []
     issue_candidates: List[Tuple[TestCaseSpec, str, str]] = []
-    counts = {
-        "Match (Pending Visual Check)": 0,
-        "Platform Divergence": 0,
-        "Both Fail": 0,
-        "Blocked": 0,
-        "Incomplete": 0,
-    }
+    counts: Dict[str, int] = {}
+    is_single_platform = not (has_android and has_ios)
 
     for spec in specs:
-        a = android_map.get(spec.tc_id)
-        i = ios_map.get(spec.tc_id)
-        verdict, deviating = classify_case(a, i)
+        a = android_map.get(spec.tc_id) if has_android else None
+        i = ios_map.get(spec.tc_id) if has_ios else None
+        verdict, deviating = classify_case(a, i, has_android=has_android, has_ios=has_ios)
         counts[verdict] = counts.get(verdict, 0) + 1
 
-        if verdict in {"Platform Divergence", "Both Fail"}:
+        if is_issue_verdict(verdict):
             issue_candidates.append((spec, verdict, deviating))
 
-        a_shot = f"[Android]({rel_link(out_path, a.screenshot, workspace_root)})" if a and a.screenshot else "N/A"
-        i_shot = f"[iOS]({rel_link(out_path, i.screenshot, workspace_root)})" if i and i.screenshot else "N/A"
+        a_status = a.status if a else ("MISSING" if has_android else "PENDING")
+        i_status = i.status if i else ("MISSING" if has_ios else "PENDING")
+        a_shot = f"[Android]({rel_link(out_path, a.screenshot, workspace_root)})" if a and a.screenshot else ("Pending" if not has_android else "N/A")
+        i_shot = f"[iOS]({rel_link(out_path, i.screenshot, workspace_root)})" if i and i.screenshot else ("Pending" if not has_ios else "N/A")
+        a_repro = format_repro(a)
+        i_repro = format_repro(i)
 
         rows.append(
-            f"| {spec.tc_id} | {escape_md(spec.title)} | {a.status if a else 'MISSING'} "
-            f"| {i.status if i else 'MISSING'} | **{verdict}** | {escape_md(deviating)} "
+            f"| {spec.tc_id} | {escape_md(spec.title)} | {a_status} "
+            f"| {i_status} | **{verdict}** | {escape_md(deviating)} "
             f"| {a_shot} / {i_shot} |"
         )
+
+        a_obs = a.observed if a else ("Pending Android verification" if not has_android else "N/A")
+        i_obs = i.observed if i else ("Pending iOS verification" if not has_ios else "N/A")
+        a_extra = ""
+        if a_repro:
+            a_extra += f" _[{a_repro}]_"
+        if a and a.notes:
+            a_extra += f" _(Notes: {a.notes})_"
+        i_extra = ""
+        if i_repro:
+            i_extra += f" _[{i_repro}]_"
+        if i and i.notes:
+            i_extra += f" _(Notes: {i.notes})_"
 
         details.append(
             "\n".join(
@@ -257,19 +381,62 @@ def render_parity_matrix(
                     f"- **Verdict**: `{verdict}` — {deviating}",
                     f"- **Expected (PRD)**: {spec.expected_prd or 'See Master Test Plan'}",
                     f"- **Expected (Figma)**: {spec.expected_figma or 'See Master Test Plan'}",
-                    f"- **Android (`{a.status if a else 'MISSING'}`)**: {a.observed if a else 'N/A'}"
-                    + (f" _(Notes: {a.notes})_" if a and a.notes else ""),
-                    f"- **iOS (`{i.status if i else 'MISSING'}`)**: {i.observed if i else 'N/A'}"
-                    + (f" _(Notes: {i.notes})_" if i and i.notes else ""),
+                    f"- **Android (`{a_status}`)**: {a_obs}{a_extra}",
+                    f"- **iOS (`{i_status}`)**: {i_obs}{i_extra}",
                     f"- **Screenshots**: {a_shot} | {i_shot}",
-                    f"- **Flows**: Android `{a.flow if a and a.flow else 'N/A'}` | iOS `{i.flow if i and i.flow else 'N/A'}`",
+                    f"- **Flows**: Android `{a.flow if a and a.flow else ('Pending' if not has_android else 'N/A')}` | iOS `{i.flow if i and i.flow else ('Pending' if not has_ios else 'N/A')}`",
                 ]
             )
         )
 
     feature = android_meta.get("feature") or ios_meta.get("feature") or plan_path.parent.name
-    run_id = android_meta.get("run_id") or ios_meta.get("run_id") or out_path.parent.name
+    run_id_display = format_run_id_display(android_meta, ios_meta, has_android, has_ios, out_path.parent.name)
     plan_rel = rel_link(out_path, str(plan_path), workspace_root)
+    android_dev_line = (
+        f"`{android_meta.get('device', 'unknown')}` (`{android_meta.get('app_id', '')}`)"
+        if has_android
+        else "`Pending` (not yet verified)"
+    )
+    ios_dev_line = (
+        f"`{ios_meta.get('device', 'unknown')}` (`{ios_meta.get('app_id', '')}`)"
+        if has_ios
+        else "`Pending` (not yet verified)"
+    )
+
+    if is_single_platform:
+        tested_name = "Android" if has_android else "iOS"
+        pending_name = "iOS" if has_android else "Android"
+        summary_rows = [
+            f"| Pass (Pending {pending_name}) | {counts.get(f'Pass (Pending {pending_name})', 0)} |",
+            f"| {tested_name} Fail (Pending {pending_name}) | {counts.get(f'{tested_name} Fail (Pending {pending_name})', 0)} |",
+            f"| Blocked | {counts.get('Blocked', 0)} |",
+            f"| **Total** | **{len(specs)}** |",
+        ]
+        plan_ws = rel_link(workspace_root / "README.md", str(plan_path), workspace_root)
+        existing_flag = "--android" if has_android else "--ios"
+        missing_flag = "--ios" if has_android else "--android"
+        existing_res = android_results_path if has_android else ios_results_path
+        existing_res_ws = (
+            rel_link(workspace_root / "README.md", str(existing_res), workspace_root)
+            if existing_res
+            else f"result/{feature}/<run-id-1>/{'android' if has_android else 'ios'}/results.json"
+        )
+        callout_lines = [
+            f"> [!NOTE]",
+            f"> **Single-Platform Mode ({tested_name} only — {pending_name} Pending).** Shared spec `{plan_ws}` is frozen and ready for {pending_name} (no need to rewrite test cases). Once {pending_name} finishes, pair both results with:",
+            f"> `python3 .agents/skills/cross-platform-qc/scripts/build_parity_matrix.py --plan {plan_ws} {existing_flag} {existing_res_ws} {missing_flag} result/{feature}/<run-id-2>/{'ios' if has_android else 'android'}/results.json --out result/{feature}/<run-id-2>/PARITY-MATRIX.md --issues-dir issues/{feature} --overwrite-issues`",
+        ]
+    else:
+        summary_rows = [
+            f"| Match (Pending Visual Check) | {counts.get('Match (Pending Visual Check)', 0)} |",
+            f"| Platform Divergence | {counts.get('Platform Divergence', 0)} |",
+            f"| Both Fail | {counts.get('Both Fail', 0)} |",
+            f"| Blocked | {counts.get('Blocked', 0)} |",
+            f"| **Total** | **{len(specs)}** |",
+        ]
+        callout_lines = [
+            "> **Visual Audit Reminder**: Inspect Android & iOS screenshots side-by-side for every `Match (Pending Visual Check)` row. Reclassify to `Platform Divergence` if copy, layout, state, or behavior differs."
+        ]
 
     token_section = (
         ["", "## Token Usage Summary", "", *render_token_usage_table(token_data)]
@@ -277,27 +444,25 @@ def render_parity_matrix(
         else []
     )
 
+    title_suffix = f" ({'Android Only — iOS Pending' if has_android and not has_ios else 'iOS Only — Android Pending'})" if is_single_platform else ""
+
     md = "\n".join(
         [
-            f"# Cross-Platform Parity Matrix — {feature}",
+            f"# Cross-Platform Parity Matrix — {feature}{title_suffix}",
             "",
-            f"- **Run ID**: `{run_id}`",
+            f"- **Run ID**: {run_id_display}",
             f"- **Master Test Plan**: [{plan_path.name}]({plan_rel})",
-            f"- **Android Device**: `{android_meta.get('device', 'unknown')}` (`{android_meta.get('app_id', '')}`)",
-            f"- **iOS Device**: `{ios_meta.get('device', 'unknown')}` (`{ios_meta.get('app_id', '')}`)",
+            f"- **Android Device**: {android_dev_line}",
+            f"- **iOS Device**: {ios_dev_line}",
             "",
             "## Summary",
             "",
             "| Category | Count |",
             "| :--- | :---: |",
-            f"| Match (Pending Visual Check) | {counts['Match (Pending Visual Check)']} |",
-            f"| Platform Divergence | {counts['Platform Divergence']} |",
-            f"| Both Fail | {counts['Both Fail']} |",
-            f"| Blocked | {counts['Blocked']} |",
-            f"| **Total** | **{len(specs)}** |",
+            *summary_rows,
             *token_section,
             "",
-            "> **Visual Audit Reminder**: Inspect Android & iOS screenshots side-by-side for every `Match (Pending Visual Check)` row. Reclassify to `Platform Divergence` if copy, layout, state, or behavior differs.",
+            *callout_lines,
             "",
             "## 1-to-1 Parity Table",
             "",
@@ -321,6 +486,8 @@ def status_badge(status: str) -> str:
         return "❌ FAIL"
     if status == "BLOCKED":
         return "⚠️ BLOCKED"
+    if status == "PENDING":
+        return "⏳ PENDING"
     return "⬜ MISSING"
 
 
@@ -332,11 +499,14 @@ def render_living_docs(
     ios_map: Dict[str, PlatformResult],
     out_path: Path,
     workspace_root: Path,
+    has_android: bool = True,
+    has_ios: bool = True,
 ) -> str:
     feature_slug = android_meta.get("feature") or ios_meta.get("feature") or doc.source_path.parent.name
-    run_id = android_meta.get("run_id") or ios_meta.get("run_id") or out_path.parent.name
+    run_id_display = format_run_id_display(android_meta, ios_meta, has_android, has_ios, out_path.parent.name)
     spec_rel = rel_link(out_path, str(doc.source_path), workspace_root)
     matrix_rel = rel_link(out_path, str(out_path.parent / "PARITY-MATRIX.md"), workspace_root)
+    is_single_platform = not (has_android and has_ios)
 
     # Group scenarios by Rule (preserving order)
     rule_order: List[str] = []
@@ -357,23 +527,25 @@ def render_living_docs(
         scenario_blocks: List[str] = []
 
         for spec in rule_specs:
-            a = android_map.get(spec.tc_id)
-            i = ios_map.get(spec.tc_id)
-            verdict, deviating = classify_case(a, i)
-            if verdict.startswith("Match"):
+            a = android_map.get(spec.tc_id) if has_android else None
+            i = ios_map.get(spec.tc_id) if has_ios else None
+            verdict, deviating = classify_case(a, i, has_android=has_android, has_ios=has_ios)
+            if verdict.startswith("Match") or verdict.startswith("Pass (Pending"):
                 r_match += 1
             elif verdict == "Platform Divergence":
                 r_div += 1
-            elif verdict == "Both Fail":
+            elif verdict in {"Both Fail", "Android Fail (Pending iOS)", "iOS Fail (Pending Android)"}:
                 r_fail += 1
             else:
                 r_blk += 1
 
-            a_status = a.status if a else "MISSING"
-            i_status = i.status if i else "MISSING"
-            a_shot = f"[Android]({rel_link(out_path, a.screenshot, workspace_root)})" if a and a.screenshot else "N/A"
-            i_shot = f"[iOS]({rel_link(out_path, i.screenshot, workspace_root)})" if i and i.screenshot else "N/A"
+            a_status = a.status if a else ("MISSING" if has_android else "PENDING")
+            i_status = i.status if i else ("MISSING" if has_ios else "PENDING")
+            a_shot = f"[Android]({rel_link(out_path, a.screenshot, workspace_root)})" if a and a.screenshot else ("Pending" if not has_android else "N/A")
+            i_shot = f"[iOS]({rel_link(out_path, i.screenshot, workspace_root)})" if i and i.screenshot else ("Pending" if not has_ios else "N/A")
             tag_line = " ".join(f"`{t}`" for t in spec.tags) if spec.tags else f"`@{spec.tc_id}`"
+            a_repro = format_repro(a)
+            i_repro = format_repro(i)
 
             step_lines: List[str] = []
             if spec.gherkin_steps:
@@ -389,6 +561,11 @@ def render_living_docs(
                 if spec.expected_figma:
                     step_lines.append(f"  And [Figma] {spec.expected_figma}")
 
+            a_obs = a.observed if a else ("Pending Android verification" if not has_android else "N/A")
+            i_obs = i.observed if i else ("Pending iOS verification" if not has_ios else "N/A")
+            a_extra = (f" _[{a_repro}]_" if a_repro else "") + (f" _(Notes: {a.notes})_" if a and a.notes else "")
+            i_extra = (f" _[{i_repro}]_" if i_repro else "") + (f" _(Notes: {i.notes})_" if i and i.notes else "")
+
             scenario_blocks.append(
                 "\n".join(
                     [
@@ -402,19 +579,22 @@ def render_living_docs(
                         *step_lines,
                         "```",
                         "",
-                        f"- **Observed (Android)**: {a.observed if a else 'N/A'}"
-                        + (f" _(Notes: {a.notes})_" if a and a.notes else ""),
-                        f"- **Observed (iOS)**: {i.observed if i else 'N/A'}"
-                        + (f" _(Notes: {i.notes})_" if i and i.notes else ""),
+                        f"- **Observed (Android)**: {a_obs}{a_extra}",
+                        f"- **Observed (iOS)**: {i_obs}{i_extra}",
                         f"- **Evidence**: {a_shot} | {i_shot}",
-                        f"- **Maestro Flows**: Android `{a.flow if a and a.flow else 'N/A'}` | iOS `{i.flow if i and i.flow else 'N/A'}`",
+                        f"- **Maestro Flows**: Android `{a.flow if a and a.flow else ('Pending' if not has_android else 'N/A')}` | iOS `{i.flow if i and i.flow else ('Pending' if not has_ios else 'N/A')}`",
                     ]
                 )
             )
 
-        rule_summary_rows.append(
-            f"| {escape_md(rule_name)} | {len(rule_specs)} | {r_match} | {r_div} | {r_fail} | {r_blk} |"
-        )
+        if is_single_platform:
+            rule_summary_rows.append(
+                f"| {escape_md(rule_name)} | {len(rule_specs)} | {r_match} | {r_fail} | {r_blk} |"
+            )
+        else:
+            rule_summary_rows.append(
+                f"| {escape_md(rule_name)} | {len(rule_specs)} | {r_match} | {r_div} | {r_fail} | {r_blk} |"
+            )
         rule_sections.append(
             "\n".join([f"## Rule: {rule_name}", "", "\n\n---\n\n".join(scenario_blocks)])
         )
@@ -432,6 +612,29 @@ def render_living_docs(
         ]
 
     desc_block = (["", *[f"> {line}" for line in doc.description]] if doc.description else [])
+    android_dev_line = (
+        f"`{android_meta.get('device', 'unknown')}` (`{android_meta.get('app_id', '')}`)"
+        if has_android
+        else "`Pending` (not yet verified)"
+    )
+    ios_dev_line = (
+        f"`{ios_meta.get('device', 'unknown')}` (`{ios_meta.get('app_id', '')}`)"
+        if has_ios
+        else "`Pending` (not yet verified)"
+    )
+
+    if is_single_platform:
+        tested_name = "Android" if has_android else "iOS"
+        pending_name = "iOS" if has_android else "Android"
+        table_header = [
+            f"| Rule | Scenarios | Pass (Pending {pending_name}) | {tested_name} Fail | Blocked / Other |",
+            "| :--- | :---: | :---: | :---: | :---: |",
+        ]
+    else:
+        table_header = [
+            "| Rule | Scenarios | Match (Pending Visual Check) | Divergence | Both Fail | Blocked / Other |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        ]
 
     return "\n".join(
         [
@@ -439,16 +642,15 @@ def render_living_docs(
             *desc_block,
             "",
             f"- **Feature Slug**: `{feature_slug}`",
-            f"- **Run ID**: `{run_id}`",
+            f"- **Run ID**: {run_id_display}",
             f"- **Source Specification**: [{doc.source_path.name}]({spec_rel})",
             f"- **Parity Matrix**: [PARITY-MATRIX.md]({matrix_rel})",
-            f"- **Android Device**: `{android_meta.get('device', 'unknown')}` (`{android_meta.get('app_id', '')}`)",
-            f"- **iOS Device**: `{ios_meta.get('device', 'unknown')}` (`{ios_meta.get('app_id', '')}`)",
+            f"- **Android Device**: {android_dev_line}",
+            f"- **iOS Device**: {ios_dev_line}",
             "",
             "## Coverage by Business Rule",
             "",
-            "| Rule | Scenarios | Match (Pending Visual Check) | Divergence | Both Fail | Blocked / Other |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            *table_header,
             *rule_summary_rows,
             "",
             *bg_block,
@@ -479,22 +681,26 @@ def write_issue_stubs(
     plan_path: Path,
     workspace_root: Path,
     overwrite: bool,
+    has_android: bool = True,
+    has_ios: bool = True,
 ) -> List[Path]:
     issues_dir.mkdir(parents=True, exist_ok=True)
     created: List[Path] = []
     feature = android_meta.get("feature") or ios_meta.get("feature") or plan_path.parent.name
-    run_id = android_meta.get("run_id") or ios_meta.get("run_id") or "unknown"
+    run_id_display = format_run_id_display(android_meta, ios_meta, has_android, has_ios, "unknown")
 
     for spec, verdict, deviating in issue_candidates:
         issue_path = issues_dir / f"ISSUE-{spec.tc_id}-{slugify(spec.title)}.md"
         if issue_path.exists() and not overwrite:
             continue
 
-        a = android_map.get(spec.tc_id)
-        i = ios_map.get(spec.tc_id)
+        a = android_map.get(spec.tc_id) if has_android else None
+        i = ios_map.get(spec.tc_id) if has_ios else None
         tag = platform_tag_for_issue(verdict, deviating)
-        a_link = f"[Android {spec.tc_id}]({rel_link(issue_path, a.screenshot, workspace_root)})" if a and a.screenshot else "N/A"
-        i_link = f"[iOS {spec.tc_id}]({rel_link(issue_path, i.screenshot, workspace_root)})" if i and i.screenshot else "N/A"
+        a_link = f"[Android {spec.tc_id}]({rel_link(issue_path, a.screenshot, workspace_root)})" if a and a.screenshot else ("Pending" if not has_android else "N/A")
+        i_link = f"[iOS {spec.tc_id}]({rel_link(issue_path, i.screenshot, workspace_root)})" if i and i.screenshot else ("Pending" if not has_ios else "N/A")
+        a_repro = format_repro(a)
+        i_repro = format_repro(i)
 
         repro_lines: List[str] = []
         if spec.gherkin_steps:
@@ -526,21 +732,46 @@ def write_issue_stubs(
         if not expected_lines:
             expected_lines.append(f"See `{spec.tc_id}` in `{plan_path.name}`.")
 
-        actual_lines = [
-            f"- **Android (`{android_meta.get('device', 'unknown')}` — {a.status if a else 'MISSING'})**: "
-            f"{a.observed if a else 'N/A'}" + (f" ({a.notes})" if a and a.notes else ""),
-            f"- **iOS (`{ios_meta.get('device', 'unknown')}` — {i.status if i else 'MISSING'})**: "
-            f"{i.observed if i else 'N/A'}" + (f" ({i.notes})" if i and i.notes else ""),
-            "",
-            f"- **Evidence (Screenshots)**: Android: {a_link} | iOS: {i_link}",
-            f"- **Maestro Flows**: Android: `{a.flow if a and a.flow else 'N/A'}` | iOS: `{i.flow if i and i.flow else 'N/A'}`",
-        ]
+        actual_lines: List[str] = []
+        if has_android:
+            a_suffix = (f" — **{a_repro}**" if a_repro else "") + (f" ({a.notes})" if a and a.notes else "")
+            actual_lines.append(
+                f"- **Android (`{android_meta.get('device', 'unknown')}` — {a.status if a else 'MISSING'})**: "
+                f"{a.observed if a else 'N/A'}{a_suffix}"
+            )
+        else:
+            actual_lines.append("- **Android**: Pending verification")
 
+        if has_ios:
+            i_suffix = (f" — **{i_repro}**" if i_repro else "") + (f" ({i.notes})" if i and i.notes else "")
+            actual_lines.append(
+                f"- **iOS (`{ios_meta.get('device', 'unknown')}` — {i.status if i else 'MISSING'})**: "
+                f"{i.observed if i else 'N/A'}{i_suffix}"
+            )
+        else:
+            actual_lines.append("- **iOS**: Pending verification")
+
+        actual_lines.extend(
+            [
+                "",
+                f"- **Evidence (Screenshots)**: Android: {a_link} | iOS: {i_link}",
+                f"- **Maestro Flows**: Android: `{a.flow if a and a.flow else ('Pending' if not has_android else 'N/A')}` | iOS: `{i.flow if i and i.flow else ('Pending' if not has_ios else 'N/A')}`",
+            ]
+        )
+
+        verify_cmds: List[str] = []
+        if has_android and (tag in {"Android", "Android & iOS"} or not has_ios):
+            verify_cmds.append(
+                f"python3 maestro/common/run_suite.py --feature {feature} --platform android --only {spec.tc_id}"
+            )
+        if has_ios and (tag in {"iOS", "Android & iOS"} or not has_android):
+            verify_cmds.append(
+                f"python3 maestro/common/run_suite.py --feature {feature} --platform ios --only {spec.tc_id}"
+            )
         verify_lines = [
             "### Quick Verify (0 tokens)",
             "```bash",
-            f"python3 maestro/common/run_suite.py --feature {feature} --platform android --only {spec.tc_id}",
-            f"python3 maestro/common/run_suite.py --feature {feature} --platform ios --only {spec.tc_id}",
+            *verify_cmds,
             "```",
         ]
 
@@ -550,7 +781,7 @@ def write_issue_stubs(
                 f"[{tag}] {spec.title} ({spec.tc_id})",
                 "",
                 "### Summary",
-                f"{verdict} on `{feature}` ({spec.tc_id}, run `{run_id}`): {deviating}.",
+                f"{verdict} on `{feature}` ({spec.tc_id}, run {run_id_display}): {deviating}.",
                 "",
                 "### Steps to reproduce",
                 *repro_lines,
@@ -571,19 +802,30 @@ def write_issue_stubs(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Cross-Platform Parity Matrix from Android & iOS QC results.")
+    parser = argparse.ArgumentParser(
+        description="Build Cross-Platform Parity Matrix (or Single-Platform Pending Parity report) from Android/iOS QC results."
+    )
     parser.add_argument("--plan", required=True, type=Path, help="Path to Master spec (.feature or QC-TEST-PLAN.md)")
-    parser.add_argument("--android", required=True, type=Path, help="Path to android/results.json")
-    parser.add_argument("--ios", required=True, type=Path, help="Path to ios/results.json")
+    parser.add_argument("--android", default=None, type=Path, help="Path to android/results.json (optional if --ios is given)")
+    parser.add_argument("--ios", default=None, type=Path, help="Path to ios/results.json (optional if --android is given)")
     parser.add_argument("--out", required=True, type=Path, help="Output path for PARITY-MATRIX.md")
     parser.add_argument("--living-docs", type=Path, default=None, help="Output path for LIVING-DOCS.md (auto-enabled for .feature specs)")
     parser.add_argument("--no-living-docs", action="store_true", help="Disable LIVING-DOCS.md generation")
-    parser.add_argument("--token-usage-dir", type=Path, default=None, help="Directory with android.json & ios.json token usage logs")
+    parser.add_argument("--token-usage-dir", type=Path, default=None, help="Directory with android.json / ios.json token usage logs (and output for summary.md)")
+    parser.add_argument("--android-token-usage", type=Path, default=None, help="Explicit path to android.json token usage (useful when pairing across different run IDs)")
+    parser.add_argument("--ios-token-usage", type=Path, default=None, help="Explicit path to ios.json token usage (useful when pairing across different run IDs)")
     parser.add_argument("--issues-dir", type=Path, default=None, help="Directory to emit ISSUE-TC-XX-*.md stubs")
     parser.add_argument("--workspace-root", type=Path, default=Path.cwd(), help="Workspace root for relative paths")
     parser.add_argument("--allow-partial", action="store_true", help="Write report even if validation errors occur")
     parser.add_argument("--overwrite-issues", action="store_true", help="Overwrite existing issue files")
     args = parser.parse_args()
+
+    if not args.android and not args.ios:
+        print("ERROR: Provide at least one of --android or --ios.", file=sys.stderr)
+        return 2
+
+    has_android = args.android is not None
+    has_ios = args.ios is not None
 
     workspace_root = args.workspace_root.resolve()
     plan_resolved = args.plan.resolve()
@@ -591,8 +833,22 @@ def main() -> int:
     specs = doc.specs
     expected_ids = [s.tc_id for s in specs]
 
-    android_meta, android_map, android_errors = load_platform_results(args.android.resolve(), expected_ids, workspace_root)
-    ios_meta, ios_map, ios_errors = load_platform_results(args.ios.resolve(), expected_ids, workspace_root)
+    android_meta: dict = {}
+    android_map: Dict[str, PlatformResult] = {}
+    android_errors: List[str] = []
+    if args.android:
+        android_meta, android_map, android_errors = load_platform_results(
+            args.android.resolve(), expected_ids, workspace_root
+        )
+
+    ios_meta: dict = {}
+    ios_map: Dict[str, PlatformResult] = {}
+    ios_errors: List[str] = []
+    if args.ios:
+        ios_meta, ios_map, ios_errors = load_platform_results(
+            args.ios.resolve(), expected_ids, workspace_root
+        )
+
     all_errors = android_errors + ios_errors
 
     if all_errors:
@@ -602,8 +858,17 @@ def main() -> int:
         if not args.allow_partial:
             return 1
 
+    feature = android_meta.get("feature") or ios_meta.get("feature") or plan_resolved.parent.name
     token_dir = args.token_usage_dir.resolve() if args.token_usage_dir else None
-    token_data = load_token_usage(token_dir)
+    token_data = load_token_usage(
+        token_dir=token_dir,
+        android_token_path=args.android_token_usage,
+        ios_token_path=args.ios_token_usage,
+        workspace_root=workspace_root,
+        feature=feature,
+        android_meta=android_meta,
+        ios_meta=ios_meta,
+    )
 
     out_path = args.out.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -613,10 +878,14 @@ def main() -> int:
         ios_meta=ios_meta,
         android_map=android_map,
         ios_map=ios_map,
-        plan_path=args.plan.resolve(),
+        plan_path=plan_resolved,
         out_path=out_path,
         workspace_root=workspace_root,
         token_data=token_data,
+        has_android=has_android,
+        has_ios=has_ios,
+        android_results_path=args.android.resolve() if args.android else None,
+        ios_results_path=args.ios.resolve() if args.ios else None,
     )
     out_path.write_text(md, encoding="utf-8")
     print(f"Wrote Parity Matrix: {out_path}")
@@ -638,14 +907,15 @@ def main() -> int:
             ios_map=ios_map,
             out_path=living_docs_path,
             workspace_root=workspace_root,
+            has_android=has_android,
+            has_ios=has_ios,
         )
         living_docs_path.write_text(living_md, encoding="utf-8")
         print(f"Wrote Living Documentation: {living_docs_path}")
 
     if token_dir and token_data:
-        feature = android_meta.get("feature") or ios_meta.get("feature") or args.plan.parent.name
-        run_id = android_meta.get("run_id") or ios_meta.get("run_id") or out_path.parent.name
-        summary_path = write_token_usage_summary(token_dir, feature, run_id, token_data)
+        run_id_label = format_run_id_display(android_meta, ios_meta, has_android, has_ios, out_path.parent.name).replace("`", "")
+        summary_path = write_token_usage_summary(token_dir, feature, run_id_label, token_data)
         if summary_path:
             print(f"Wrote Token Usage Summary: {summary_path}")
 
@@ -657,9 +927,11 @@ def main() -> int:
             ios_meta=ios_meta,
             android_map=android_map,
             ios_map=ios_map,
-            plan_path=args.plan.resolve(),
+            plan_path=plan_resolved,
             workspace_root=workspace_root,
             overwrite=args.overwrite_issues,
+            has_android=has_android,
+            has_ios=has_ios,
         )
         print(f"Generated {len(created)} issue stub(s) in {args.issues_dir.resolve()}")
 

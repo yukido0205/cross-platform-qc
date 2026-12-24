@@ -10,6 +10,19 @@ Every `TC-xx` in `PARITY-MATRIX.md` receives exactly one verdict:
 | **Both Fail** | Both Android and iOS are `FAIL` against PRD/Figma (likely Backend bug, missing API, or unimplemented feature). | Create `issues/<feature>/ISSUE-<TC-xx>-<slug>.md` tagged `[Both Platforms / Possible BE]`. |
 | **Platform Divergence** | Either (a) one platform is `PASS` and the other is `FAIL`, **OR** (b) both are `PASS`/runnable, but copy, layout, state, or behavior differs between platforms. | Pinpoint **which platform deviates from PRD/Figma** (Android, iOS, or Both), attach both screenshots, and create `issues/<feature>/ISSUE-<TC-xx>-<slug>.md`. |
 | **Blocked** | At least one platform is `BLOCKED` (environment, missing test data, crash on launch before step, device issue) and the other is not `FAIL`. | Document blocker and rerun once unblocked. |
+| **Pass (Pending `<Other>`)** | Single-Platform Mode only: tested platform is `PASS`, second platform has not run yet. | Keep shared `.feature` frozen; upgrade to full parity verdict once second platform completes. |
+| **`<Platform>` Fail (Pending `<Other>`)** | Single-Platform Mode only: tested platform is `FAIL` (verified accurate & reproduced 2x), second platform has not run yet. | Create `issues/<feature>/ISSUE-<TC-xx>-<slug>.md` tagged `[Android]` or `[iOS]` immediately so fixes can start without waiting for the second platform. |
+
+---
+
+## Mandatory Fail Accuracy & 2x Reproduction Gate
+
+Before any `TC-xx` is finalized as `FAIL` (in Single-Platform or Full Parity mode):
+1. **Verify accuracy**: Confirm the failure is not caused by an unexpected overlay (`BLOCKED_BY_OVERLAY`), a wrong/stale selector (`inspect_screen`), or missing test preconditions, and that observed behavior genuinely violates PRD/Figma.
+2. **Reproduce 2 times**: Re-run the failing `TC-xx` **2 independent consecutive times** from a clean app state (`stopApp: true` + preconditions) and record `repro_runs: 2` and `repro_failures: <0..2>` in `results.json`:
+   - `2/2` → **Confirmed** deterministic failure.
+   - `1/2` → **Intermittent / Flaky** failure (flag explicitly in `notes` and issue report).
+   - `0/2` → **Not reproduced** (investigate transient flake before filing a defect).
 
 ---
 

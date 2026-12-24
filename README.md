@@ -93,9 +93,14 @@ cross-platform-qc/
 
 Ask your coding agent inside this workspace:
 
-> "Run cross-platform parity QC for feature `<feature>` using PRD `<link/doc>` and Figma `<url>`, on Android device `<device-id>` and iOS device `<device-id>`."
+- **Parallel (both platforms ready):**
+  > "Run cross-platform parity QC for feature `<feature>` using PRD `<link/doc>` and Figma `<url>`, on Android device `<device-id>` and iOS device `<device-id>`."
+- **Staged — Platform 1 first (no subagent spawned, shared `.feature` created once):**
+  > "Run QC for feature `<feature>` on Android `<device-id>` first using PRD `<link/doc>` and Figma `<url>`."
+- **Staged — Platform 2 later (no subagent spawned, reuses existing `e2e/<feature>/<feature>.feature` & pairs Parity Matrix):**
+  > "Now verify feature `<feature>` on iOS `<device-id>` using the existing spec and complete the parity report with Android."
 
-Re-run frozen flows directly in Terminal (0 agent tokens):
+Re-run frozen flows directly in Terminal (0 agent tokens; failed flows are automatically reproduced 2x via `--repro-on-fail 2`):
 
 ```bash
 # Validate a Gherkin BDD spec before sign-off (0 tokens)
@@ -127,16 +132,26 @@ python3 maestro/common/run_suite.py --feature <feature> --platform android --onl
 
 Results, logs, and screenshots are saved to `result/<feature>/<run-id>/<platform>/`.
 
-Build the parity matrix and Living Documentation directly once both platform `results.json` files exist:
+Build a Single-Platform report (Pending second platform) or complete the 1-to-1 Parity Matrix once both platform `results.json` files exist (same or different `<run-id>`s):
 
 ```bash
+# Single-Platform (e.g. Android first — iOS Pending)
 python3 .agents/skills/cross-platform-qc/scripts/build_parity_matrix.py \
   --plan e2e/<feature>/<feature>.feature \
-  --android result/<feature>/<run-id>/android/results.json \
-  --ios result/<feature>/<run-id>/ios/results.json \
-  --token-usage-dir e2e/token-usage/<feature>/<run-id> \
-  --out result/<feature>/<run-id>/PARITY-MATRIX.md \
+  --android result/<feature>/<run-id-1>/android/results.json \
+  --token-usage-dir e2e/token-usage/<feature>/<run-id-1> \
+  --out result/<feature>/<run-id-1>/PARITY-MATRIX.md \
   --issues-dir issues/<feature>
+
+# Full Parity (Parallel OR Staged Platform 2 pairing across different run IDs)
+python3 .agents/skills/cross-platform-qc/scripts/build_parity_matrix.py \
+  --plan e2e/<feature>/<feature>.feature \
+  --android result/<feature>/<run-id-1>/android/results.json \
+  --ios result/<feature>/<run-id-2>/ios/results.json \
+  --token-usage-dir e2e/token-usage/<feature>/<run-id-2> \
+  --out result/<feature>/<run-id-2>/PARITY-MATRIX.md \
+  --issues-dir issues/<feature> \
+  --overwrite-issues
 ```
 
 ## License
