@@ -1,0 +1,21 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Local test artifacts & generated runs (keep directory READMEs)
+result/*
+issues/*
+e2e/token-usage/*
+!e2e/token-usage/README.md
+
+# Editor / local agent state
+.vscode/
+.idea/
+*.swp
+*.swo

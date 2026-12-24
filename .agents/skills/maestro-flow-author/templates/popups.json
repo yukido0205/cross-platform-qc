@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "description": "Random overlays suite-runner.py may dismiss before one warm retry. Copy to maestro/<Platform>/_shared/popups.json. 'when_visible' and tap actions take 'id' (accessibilityIdentifier / resource-id) and/or 'text' (matched against text, accessibilityText and value); both are regexes. iOS has no Back key, so every action is a tap. Built-in rules already cover common system alerts (ATT, location, notification, Save Password).",
+  "rules": [
+    {
+      "name": "example-coachmark-guide",
+      "enabled": false,
+      "when_visible": { "id": "^app_onboarding_guide_sheet$" },
+      "actions": [
+        { "type": "tap", "id": "^app_onboarding_guide_next_button$" },
+        { "type": "tap", "id": "^app_onboarding_guide_done_button$" }
+      ]
+    },
+    {
+      "name": "example-promo-modal",
+      "enabled": false,
+      "when_visible": { "id": "^app_promo_sheet$", "text": "Upgrade to Pro" },
+      "actions": [
+        { "type": "tap", "id": "^app_promo_close_button$" }
+      ]
+    },
+    {
+      "name": "example-system-camera-permission",
+      "enabled": false,
+      "when_visible": { "text": "Would Like to Access the Camera" },
+      "actions": [
+        { "type": "tap", "text": "^Allow$" }
+      ]
+    }
+  ]
+}

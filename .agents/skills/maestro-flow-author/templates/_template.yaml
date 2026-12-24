@@ -1,0 +1,28 @@
+# tc-01-<slug>.yaml
+# Test Case: TC-01 <Description of scenario from QC-TEST-PLAN.md>
+# Account Requirement: <optional — e.g. signed-in account with >= 1 saved item>
+# Target App: com.example.app
+appId: com.example.app
+name: "TC-01 <Description of scenario>"
+---
+# 1. Cold UI reset + idempotent precondition setup
+- launchApp:
+    clearState: false          # keep the signed-in session
+    stopApp: true              # drop stale alerts, sheets and the nav stack
+- runFlow: ../../_nav/<screen>.yaml
+
+# 2. Action steps (accessibility IDs first; index: 0 or a row regex for dynamic rows)
+- extendedWaitUntil:
+    visible:
+      id: "<view_id>"
+    timeout: 10000
+
+- tapOn:
+    id: "<view_id>"
+
+# 3. Assertions (required: verify the PRD/TC behaviour without hardcoded account data)
+- assertVisible:
+    text: "<Static label or regex>"
+
+- assertVisible:
+    id: "<expected_element_id>"
