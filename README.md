@@ -126,4 +126,6 @@ python3 -m unittest discover -s .agents/hooks/tests -v
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](./LICENSE).
+
+*Android, iOS, Apple, Maestro, Figma, Claude, Gemini, Antigravity, Jira, GitLab, GitHub, and Slack are trademarks of their respective owners. This project is an independent open-source toolkit and is not affiliated with, sponsored by, or endorsed by any of them.*
