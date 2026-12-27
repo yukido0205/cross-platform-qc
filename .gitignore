@@ -11,8 +11,19 @@ __pycache__/
 # Local test artifacts & generated runs (keep directory READMEs)
 result/*
 issues/*
+e2e/*
+!e2e/token-usage/
 e2e/token-usage/*
 !e2e/token-usage/README.md
+
+# App-specific Maestro flows & local device helpers (avoid leaking real app data)
+maestro/Android/*
+maestro/iOS/*
+
+# Local secrets / environment variables
+.env
+.env.*
+*.env.local
 
 # Editor / local agent state
 .vscode/
