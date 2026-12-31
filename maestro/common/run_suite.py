@@ -8,6 +8,7 @@ agent execution).
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -68,6 +69,44 @@ def acquire_platform_device_lease(
         mod.register_cleanup(leased)
         return leased, lambda: mod.release(leased)
     return explicit_device, None
+
+
+@contextlib.contextmanager
+def optional_qc_machine_gate(enabled: bool, label: str):
+    """Optionally acquire `agentic-sdlc-core` `machine_gate(stack='qc')` after device lease (`NoHoldAndWait`).
+
+    100% standalone-safe: if `agentic-sdlc-core` is not present on the QA machine or `--no-machine-gate`
+    is passed, yields immediately with zero overhead.
+    """
+    if not enabled or os.environ.get("AGENTIC_SDLC_DISABLE_CORE") == "1":
+        yield
+        return
+
+    candidates: list[Path] = []
+    env_core = os.environ.get("AGENTIC_SDLC_CORE_DIR", "").strip()
+    if env_core:
+        candidates.append(Path(env_core).expanduser().resolve())
+    candidates.append((WORKSPACE_ROOT.parent / "agentic-sdlc-core").resolve())
+
+    core_root = next((p for p in candidates if (p / "sdlc_core" / "machine_gate.py").is_file()), None)
+    if core_root is None:
+        yield
+        return
+
+    added = False
+    if str(core_root) not in sys.path:
+        sys.path.insert(0, str(core_root))
+        added = True
+    try:
+        from sdlc_core import machine_gate as mg_mod
+
+        lock_dir = Path(os.environ.get("AGENTIC_SDLC_MACHINE_LOCK_DIR", str(mg_mod.DEFAULT_LOCK_DIR)))
+        slots = int(os.environ.get("AGENTIC_SDLC_MACHINE_SLOTS", "1"))
+        with mg_mod.machine_gate("qc", label=label, lock_dir=lock_dir, slots=slots):
+            yield
+    finally:
+        if added and str(core_root) in sys.path:
+            sys.path.remove(str(core_root))
 
 
 def resolve_spec_path(feature: str, explicit_spec: Optional[str]) -> Optional[Path]:
@@ -175,6 +214,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=180, help="Per-flow timeout in seconds (default: 180)")
     parser.add_argument("--repro-on-fail", type=int, default=2, help="Independent clean reproduction runs when a flow fails in verify mode (default: 2; 0 to disable)")
     parser.add_argument("--no-device-lock", action="store_true", help="Skip OS-level emulator/simulator mutex lease acquisition")
+    parser.add_argument("--no-machine-gate", action="store_true", help="Skip cross-stack machine_gate coordination when agentic-sdlc-core is co-installed")
     parser.add_argument("--env", action="append", default=[], help="Extra Maestro env var KEY=VAL (repeatable)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned flows without executing Maestro")
     args = parser.parse_args()
@@ -268,7 +308,11 @@ def main() -> int:
     suite_start = time.monotonic()
     pass_count = fail_count = 0
 
+    _mg_stack = contextlib.ExitStack()
     try:
+        _mg_stack.enter_context(
+            optional_qc_machine_gate(not args.no_machine_gate, f"qc:{args.platform}:{target_slug}")
+        )
         for flow in flows:
             tc_id = extract_tc_id(flow)
             log_file = logs_dir / f"{tc_id}.log"
@@ -352,6 +396,7 @@ def main() -> int:
                 entry["repro_logs"] = repro_logs
             results.append(entry)
     finally:
+        _mg_stack.close()
         if callable(release_lease_fn):
             release_lease_fn()
 

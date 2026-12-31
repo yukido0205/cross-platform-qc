@@ -17,6 +17,7 @@ Designed for Dev & QC to execute large suites (~270 test cases) efficiently:
 """
 import argparse
 import atexit
+import contextlib
 import datetime as dt
 import json
 import os
@@ -49,6 +50,31 @@ MAESTRO_BIN_DIR = os.path.expanduser("~/.maestro/bin")
 os.environ["PATH"] = f"{MAESTRO_BIN_DIR}:{os.environ.get('PATH', '')}"
 MAESTRO = shutil.which("maestro") or os.path.join(MAESTRO_BIN_DIR, "maestro")
 DEFAULT_BUNDLE_ID = os.environ.get("IOS_BUNDLE_ID", "")
+
+
+@contextlib.contextmanager
+def _optional_cross_stack_machine_gate(label: str):
+    """Acquire `agentic-sdlc-core` `machine_gate(stack='ios')` after simulator lease if Core is available (`NoHoldAndWait`)."""
+    if os.environ.get("AGENTIC_SDLC_DISABLE_CORE") == "1" or os.environ.get("SUITE_RUNNER_NO_MACHINE_GATE") == "1":
+        yield
+        return
+    repo_scripts = Path(_SCRIPT_DIR).resolve().parents[2] / "scripts"
+    bridge_py = repo_scripts / "sdlc_core_bridge.py"
+    if not bridge_py.is_file():
+        yield
+        return
+    added = False
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+        added = True
+    try:
+        import sdlc_core_bridge as _scb
+
+        with _scb.optional_machine_gate("ios", label=label):
+            yield
+    finally:
+        if added and str(repo_scripts) in sys.path:
+            sys.path.remove(str(repo_scripts))
 
 
 def resolve_app_process(device_id: str, bundle_id: str) -> str:
@@ -815,6 +841,8 @@ def main():
     C_CYAN = "\033[1;36m" if is_tty else ""
     C_DIM = "\033[2m" if is_tty else ""
 
+    _mg_stack = contextlib.ExitStack()
+    _mg_stack.enter_context(_optional_cross_stack_machine_gate(f"maestro-ios:{device_id}"))
     try:
         for idx, flow in enumerate(flows, start=1):
             ac = flow["ac"]
@@ -968,6 +996,8 @@ def main():
         print(msg, flush=True)
         with open(progress_log, "a", encoding="utf-8") as f:
             f.write(f"{msg.strip()}\n")
+    finally:
+        _mg_stack.close()
 
     total_suite_duration = time.time() - start_suite_time
     mins, secs = divmod(int(total_suite_duration), 60)

@@ -1,0 +1,22 @@
+{
+  "plugin_api_version": 1,
+  "plugin_role": "qc-bridge",
+  "display_name": "Cross-Platform Black-Box QC",
+  "capabilities": [
+    "quick_0_token_suite",
+    "verify_issue_handoff",
+    "adaptive_step_coverage",
+    "parity_matrix",
+    "test_engine_sync_check"
+  ],
+  "issue_glob": "issues/*/*.md",
+  "parity_matrix_glob": "result/*/*/PARITY-MATRIX.md",
+  "handoff_inbox_template": "e2e/issues/{ticket_id}/handoff.json",
+  "quick_verify_cmd": ["python3", "maestro/common/run_suite.py"],
+  "sync_check_cmd": [
+    "python3",
+    ".agents/skills/maestro-flow-runner/scripts/sync_test_engine.py",
+    "--check",
+    "--json"
+  ]
+}
