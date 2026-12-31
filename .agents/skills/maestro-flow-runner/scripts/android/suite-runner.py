@@ -15,7 +15,9 @@ Designed for Dev & QC to execute large suites (~270 test cases) efficiently:
 """
 import argparse
 import atexit
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -28,7 +30,18 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Set, Tuple
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    import session_transcript
+except ImportError:
+    session_transcript = None  # type: ignore[assignment]
+
+from workdir import maestro_dir, token_mark
 
 # Android SDK & Maestro path resolution (respects ANDROID_HOME / ANDROID_SDK_ROOT with macOS/Linux fallbacks)
 SDK_ROOT = (
@@ -59,10 +72,11 @@ def run_adb(*args, binary=False, check=True):
     return res.stdout if binary else res.stdout.decode("utf-8", "replace")
 
 
-# Device Mutex Lock Constants & Helpers
+# Device Mutex Lock Constants & Helpers (Formally verified in specs/tla/MultiAgentLocks.tla)
 DEVICE_LOCK_DIR = Path("/tmp/android_device_locks")
 LOCK_TIMEOUT_SECONDS = 30  # Max wait time for a busy device to become free
 STALE_LOCK_AGE_SECONDS = 3600  # 1 hour max age before auto-clearing stale lock
+HANDOFF_GRACE_SECONDS = 30.0  # Bounded grace lease during Parent -> Terminal.app child startup
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -80,57 +94,162 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def get_device_lock_info(device_id: str) -> Optional[Dict[str, Any]]:
-    """Reads lock info for device if active. Cleans up stale locks automatically."""
-    lock_file = DEVICE_LOCK_DIR / f"{device_id}.lock"
+def _lock_file_for(device_id: str) -> Path:
+    return DEVICE_LOCK_DIR / f"{device_id}.lock"
+
+
+@contextlib.contextmanager
+def _device_gate(device_id: str):
+    """OS-level exclusive flock mutex serializing all lease transactions for `device_id`.
+
+    Locks a persistent hidden `.gate` file (never unlinked, eliminating UNIX flock-on-unlinked-inode
+    races) while keeping `<device_id>.lock` as an atomically replaced JSON file for `queue-monitor.py`
+    and cross-tree `Parent -> Terminal.app` child handoffs.
+    """
+    DEVICE_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", device_id)
+    gate_path = DEVICE_LOCK_DIR / f".{safe_id}.gate"
+    fd = os.open(gate_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_lease_atomic_unlocked(lock_file: Path, data: Dict[str, Any]) -> None:
+    """Atomically replace `<device_id>.lock` so lock-free readers never observe partial JSON."""
+    tmp_path = lock_file.parent / f".{lock_file.name}.tmp.{os.getpid()}"
+    try:
+        tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp_path, lock_file)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _read_active_lease_unlocked(lock_file: Path, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Read active lease under `_device_gate`; auto-cleans dead/expired leases."""
     if not lock_file.exists():
         return None
+    ts = time.time() if now is None else now
     try:
         data = json.loads(lock_file.read_text(encoding="utf-8"))
-        pid = data.get("pid")
-        acquired_at = data.get("acquired_at", 0)
-        if (time.time() - acquired_at > STALE_LOCK_AGE_SECONDS) or not _is_pid_alive(pid):
+        pid = int(data.get("pid") or 0)
+        acquired_at = float(data.get("acquired_at") or 0.0)
+        handoff_until = float(data.get("handoff_until") or 0.0)
+        expired = (ts - acquired_at) > STALE_LOCK_AGE_SECONDS
+        alive_or_in_handoff = _is_pid_alive(pid) or (ts < handoff_until)
+        if expired or not alive_or_in_handoff:
             try:
                 lock_file.unlink(missing_ok=True)
-            except Exception:
+            except OSError:
                 pass
             return None
         return data
     except Exception:
         try:
             lock_file.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
         return None
 
 
-def acquire_device_lock(device_id: str, target: str = "") -> bool:
-    """Acquires lock for device_id under current PID."""
-    DEVICE_LOCK_DIR.mkdir(parents=True, exist_ok=True)
-    lock_file = DEVICE_LOCK_DIR / f"{device_id}.lock"
-    data = {
-        "device_id": device_id,
-        "pid": os.getpid(),
-        "target": target,
-        "acquired_at": time.time(),
-    }
+def get_device_lock_info(device_id: str) -> Optional[Dict[str, Any]]:
+    """Reads lock info for device if active. Cleans up stale locks atomically."""
+    lock_file = _lock_file_for(device_id)
+    if not DEVICE_LOCK_DIR.exists() and not lock_file.exists():
+        return None
+    with _device_gate(device_id):
+        return _read_active_lease_unlocked(lock_file)
+
+
+def try_acquire_device_lock(
+    device_id: str,
+    target: str = "",
+    owned_pids: Optional[Set[int]] = None,
+    handoff_grace_s: float = 0.0,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Atomically checks and claims `device_id` iff free, stale, or owned by `owned_pids`.
+
+    Eliminates the TOCTOU check-then-write race between `get_device_lock_info` and `acquire_device_lock`.
+    Returns `(True, new_lease)` on success, or `(False, current_holder_lease)` if busy.
+    """
+    caller_pid = os.getpid()
+    allowed: Set[int] = set(owned_pids) if owned_pids else set()
+    allowed.add(caller_pid)
+    lock_file = _lock_file_for(device_id)
+
     try:
-        lock_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        return True
+        with _device_gate(device_id):
+            now = time.time()
+            cur = _read_active_lease_unlocked(lock_file, now=now)
+            if cur is not None and int(cur.get("pid") or 0) not in allowed:
+                return False, cur
+
+            data: Dict[str, Any] = {
+                "device_id": device_id,
+                "pid": caller_pid,
+                "target": target,
+                "acquired_at": now,
+            }
+            if handoff_grace_s > 0:
+                data["handoff_until"] = now + handoff_grace_s
+            _write_lease_atomic_unlocked(lock_file, data)
+            return True, data
     except Exception as e:
-        print(f"Warning: Failed to write lock file for {device_id}: {e}")
+        print(f"Warning: Failed atomic lock transaction for {device_id}: {e}")
+        return False, None
+
+
+def acquire_device_lock(
+    device_id: str,
+    target: str = "",
+    owned_pids: Optional[Set[int]] = None,
+) -> bool:
+    """Acquires or refreshes lock for `device_id` under current PID without overwriting foreign owners."""
+    acquired, _ = try_acquire_device_lock(device_id, target=target, owned_pids=owned_pids)
+    return acquired
+
+
+def mark_device_lock_handoff(device_id: str, grace_s: float = HANDOFF_GRACE_SECONDS) -> bool:
+    """Extends the current PID's lease with a bounded handoff window for Terminal.app child startup."""
+    caller_pid = os.getpid()
+    lock_file = _lock_file_for(device_id)
+    try:
+        with _device_gate(device_id):
+            now = time.time()
+            cur = _read_active_lease_unlocked(lock_file, now=now)
+            if cur is None or int(cur.get("pid") or 0) != caller_pid:
+                return False
+            cur["handoff_until"] = now + max(5.0, float(grace_s))
+            _write_lease_atomic_unlocked(lock_file, cur)
+            return True
+    except Exception:
         return False
 
 
 def release_device_lock(device_id: str):
-    """Releases lock for device_id if held by current process."""
-    lock_file = DEVICE_LOCK_DIR / f"{device_id}.lock"
-    if not lock_file.exists():
+    """Atomically releases lock for `device_id` iff still owned by current process."""
+    lock_file = _lock_file_for(device_id)
+    if not DEVICE_LOCK_DIR.exists() and not lock_file.exists():
         return
     try:
-        data = json.loads(lock_file.read_text(encoding="utf-8"))
-        if data.get("pid") == os.getpid():
-            lock_file.unlink(missing_ok=True)
+        with _device_gate(device_id):
+            if not lock_file.exists():
+                return
+            data = json.loads(lock_file.read_text(encoding="utf-8"))
+            if int(data.get("pid") or 0) == os.getpid():
+                lock_file.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -153,7 +272,7 @@ def setup_lock_cleanup(device_id: str):
 
 
 def detect_device(device_arg=None, target="", enable_lock=True, inherited_lock_pid=None):
-    """Detects connected device ID, auto-leases a free device if multiple exist, or validates the provided one."""
+    """Detects connected device ID, atomically auto-leases a free device if multiple exist, or validates the provided one."""
     env_serial = os.environ.get("ANDROID_SERIAL")
     explicit_device = device_arg or (env_serial.strip() if env_serial else None)
 
@@ -179,62 +298,63 @@ def detect_device(device_arg=None, target="", enable_lock=True, inherited_lock_p
     if explicit_device:
         if explicit_device not in devices:
             sys.exit(f"BLOCKED: Specified device '{explicit_device}' not found in active devices: {devices}")
-        lock_info = get_device_lock_info(explicit_device)
-        if lock_info and lock_info.get("pid") not in owned_pids:
-            other_pid = lock_info.get("pid")
-            target_desc = f" ({lock_info.get('target')})" if lock_info.get("target") else ""
-            print(f"⚠️  Specified device '{explicit_device}' is currently locked by PID {other_pid}{target_desc}.")
-            waited = 0
-            while waited < LOCK_TIMEOUT_SECONDS:
-                time.sleep(2)
-                waited += 2
-                lock_info = get_device_lock_info(explicit_device)
-                if not lock_info or lock_info.get("pid") in owned_pids:
-                    break
-                print(f"⏳ Waiting for device '{explicit_device}' to be released ({waited}/{LOCK_TIMEOUT_SECONDS}s)...")
-            if lock_info and lock_info.get("pid") not in owned_pids:
-                sys.exit(f"BLOCKED: Device '{explicit_device}' is busy (PID {lock_info.get('pid')}). Please wait or use another emulator.")
-        acquire_device_lock(explicit_device, target)
-        return explicit_device
+        acquired, lock_info = try_acquire_device_lock(explicit_device, target=target, owned_pids=owned_pids)
+        if acquired:
+            return explicit_device
+        other_pid = (lock_info or {}).get("pid", "?")
+        target_desc = f" ({lock_info.get('target')})" if lock_info and lock_info.get("target") else ""
+        print(f"⚠️  Specified device '{explicit_device}' is currently locked by PID {other_pid}{target_desc}.")
+        waited = 0
+        while waited < LOCK_TIMEOUT_SECONDS:
+            time.sleep(2)
+            waited += 2
+            acquired, lock_info = try_acquire_device_lock(explicit_device, target=target, owned_pids=owned_pids)
+            if acquired:
+                return explicit_device
+            print(f"⏳ Waiting for device '{explicit_device}' to be released ({waited}/{LOCK_TIMEOUT_SECONDS}s)...")
+        busy_pid = (lock_info or {}).get("pid", "?")
+        sys.exit(f"BLOCKED: Device '{explicit_device}' is busy (PID {busy_pid}). Please wait or use another emulator.")
 
     # Case 2: Only 1 device connected
     if len(devices) == 1:
         dev = devices[0]
-        lock_info = get_device_lock_info(dev)
-        if lock_info and lock_info.get("pid") not in owned_pids:
-            other_pid = lock_info.get("pid")
-            print(f"⏳ Single device '{dev}' is currently busy (PID {other_pid}). Waiting for release...")
-            waited = 0
-            while waited < LOCK_TIMEOUT_SECONDS:
-                time.sleep(2)
-                waited += 2
-                lock_info = get_device_lock_info(dev)
-                if not lock_info or lock_info.get("pid") in owned_pids:
-                    break
-            if lock_info and lock_info.get("pid") not in owned_pids:
-                sys.exit(f"BLOCKED: Device '{dev}' is busy (PID {lock_info.get('pid')}). Please wait or start a second emulator.")
-        acquire_device_lock(dev, target)
-        return dev
+        acquired, lock_info = try_acquire_device_lock(dev, target=target, owned_pids=owned_pids)
+        if acquired:
+            return dev
+        other_pid = (lock_info or {}).get("pid", "?")
+        print(f"⏳ Single device '{dev}' is currently busy (PID {other_pid}). Waiting for release...")
+        waited = 0
+        while waited < LOCK_TIMEOUT_SECONDS:
+            time.sleep(2)
+            waited += 2
+            acquired, lock_info = try_acquire_device_lock(dev, target=target, owned_pids=owned_pids)
+            if acquired:
+                return dev
+        busy_pid = (lock_info or {}).get("pid", "?")
+        sys.exit(f"BLOCKED: Device '{dev}' is busy (PID {busy_pid}). Please wait or start a second emulator.")
 
-    # Case 3: Multiple devices connected -> Smart Auto-Lease!
-    # Check all available devices and pick the first free (unlocked) one
+    # Case 3: Multiple devices connected -> Atomic Smart Auto-Lease!
     start_wait = time.time()
     first_attempt = True
     while True:
         for dev in devices:
-            lock_info = get_device_lock_info(dev)
-            if not lock_info or lock_info.get("pid") in owned_pids:
+            acquired, _ = try_acquire_device_lock(dev, target=target, owned_pids=owned_pids)
+            if acquired:
                 if not first_attempt:
                     print(f"✅ Device released! Auto-leased: {dev}")
                 else:
                     print(f"🤖 Multiple devices detected {devices}. Auto-leased available device: {dev}")
-                acquire_device_lock(dev, target)
                 return dev
 
         first_attempt = False
         elapsed = int(time.time() - start_wait)
         if elapsed >= LOCK_TIMEOUT_SECONDS:
-            busy_summary = ", ".join([f"{d} (PID {get_device_lock_info(d).get('pid')})" for d in devices if get_device_lock_info(d)])
+            busy_items = []
+            for d in devices:
+                info = get_device_lock_info(d)
+                if info:
+                    busy_items.append(f"{d} (PID {info.get('pid')})")
+            busy_summary = ", ".join(busy_items)
             sys.exit(f"BLOCKED: All connected devices are busy: [{busy_summary}]. Timed out after {LOCK_TIMEOUT_SECONDS}s.")
 
         print(f"⏳ All devices busy ({devices}). Waiting for a free device ({elapsed}/{LOCK_TIMEOUT_SECONDS}s)...")
@@ -480,7 +600,7 @@ def parse_flow_metadata(yaml_path):
     # 1. Extract AC/R code and fallback title from filename
     # e.g. ac-01-submit-disabled-look.yaml -> code="AC-01", slug="submit-disabled-look"
     base = os.path.basename(yaml_path)
-    m_file = re.match(r"^((?:ac|r|smoke|test)[-_]?\d+)[-_]?(.*)\.(?:yaml|yml)$", base, re.IGNORECASE)
+    m_file = re.match(r"^((?:ac|tc|bv|r|smoke|test)[-_]?\d+)[-_]?(.*)\.(?:yaml|yml)$", base, re.IGNORECASE)
     fallback_title = ""
     if m_file:
         ac_code = m_file.group(1).upper().replace("_", "-")
@@ -565,7 +685,7 @@ def parse_flow_metadata(yaml_path):
             continue
             
         # Explicit AC match: # AC-1: Title or # R-1: Title or # PROJ-123 AC-1 — Title
-        ac_match = re.search(r"((?:AC|R)-\d+)\s*[:—\-]\s*(.+)", comment, re.IGNORECASE)
+        ac_match = re.search(r"((?:AC|TC|BV|R)-\d+)\s*[:—\-]\s*(.+)", comment, re.IGNORECASE)
         if ac_match:
             ac_code = ac_match.group(1).upper()
             if not comment_explicit_title:
@@ -589,7 +709,7 @@ def parse_flow_metadata(yaml_path):
             comment_fallback_title = comment
 
     if yaml_name:
-        m_yn = re.match(r"^((?:AC|R)[-_]?\d+)\s*(?:[:—\-]+\s*|\s+)(.+)$", yaml_name, re.IGNORECASE)
+        m_yn = re.match(r"^((?:AC|TC|BV|R)[-_]?\d+)\s*(?:[:—\-]+\s*|\s+)(.+)$", yaml_name, re.IGNORECASE)
         if m_yn:
             title = m_yn.group(2).strip()
         else:
@@ -826,7 +946,7 @@ SYSTEM_POPUP_RULES = [
 ]
 
 SAFE_CLOSE_HINT_RE = re.compile(
-    r"^(close|dismiss|skip|later|not now|got it|no thanks)$",
+    r"^(close|dismiss|skip|later|not now|got it|no thanks|đóng|bỏ qua|để sau|đã hiểu)$",
     re.IGNORECASE,
 )
 SAFE_CLOSE_ID_RE = re.compile(r"(?:btn|iv|ic|img|action)[_-]?(?:close|dismiss|skip)(?:[_-].*)?$", re.IGNORECASE)
@@ -835,11 +955,13 @@ SAFE_CLOSE_ID_RE = re.compile(r"(?:btn|iv|ic|img|action)[_-]?(?:close|dismiss|sk
 def load_popup_rules(target_str: str) -> list[dict]:
     """Loads built-in system dialog rules + project-specific .maestro/_shared/popups.json rules."""
     rules = list(SYSTEM_POPUP_RULES)
-    candidates = [Path.cwd() / ".maestro" / "_shared" / "popups.json"]
+    candidates = [maestro_dir() / "_shared" / "popups.json", Path.cwd() / ".maestro" / "_shared" / "popups.json"]
     p = Path(target_str).resolve()
     for parent in [p, *p.parents]:
-        if parent.name == ".maestro":
-            candidates.insert(0, parent / "_shared" / "popups.json")
+        if parent.name in (".maestro", "Android"):
+            cand_p = parent / "_shared" / "popups.json"
+            if cand_p not in candidates:
+                candidates.insert(0, cand_p)
             break
     for cand in candidates:
         if cand.is_file():
@@ -1396,7 +1518,7 @@ def start_token_tracking(track_enabled=True):
     """
     if not track_enabled:
         return []
-    mark = Path(".maestro/.run/token-start.json")
+    mark = token_mark()
     # If spawned in an external Terminal by a parent suite-runner, reuse the fresh mark it just wrote
     if os.environ.get("MAESTRO_TOKEN_MARK_INHERITED") == "1" and mark.exists():
         try:
@@ -1442,7 +1564,7 @@ def write_token_report(out_dir, track_enabled=True):
     """
     if not track_enabled:
         return ""
-    mark = Path(".maestro/.run/token-start.json")
+    mark = token_mark()
     if not mark.exists():
         line = "⚠️ No token-start mark — token usage not measured"
         print(line)
@@ -1781,72 +1903,10 @@ def _user_requested_headless():
     False if the user prompt did not request it, or None if no session transcript is active."""
     if os.environ.get("SUITE_RUNNER_ALLOW_HEADLESS") == "1":
         return True
+    if session_transcript is None:
+        return None
     try:
-        import glob as _glob
-        path, fmt = None, "unknown"
-        env_path = os.environ.get("CLAUDE_TRANSCRIPT_PATH")
-        if env_path and os.path.isfile(env_path):
-            path, fmt = env_path, "claude"
-        elif os.environ.get("CLAUDECODE") == "1":
-            proj = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
-            for k in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-                sid = os.environ.get(k)
-                if sid and os.path.isfile(os.path.join(proj, f"{sid}.jsonl")):
-                    path, fmt = os.path.join(proj, f"{sid}.jsonl"), "claude"
-                    break
-            if not path:
-                files = _glob.glob(proj + "/*.jsonl")
-                if files:
-                    path, fmt = max(files, key=os.path.getmtime), "claude"
-        if not path:
-            conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", os.path.expanduser("~/.gemini/antigravity"))
-            if conv_id and app_dir:
-                cand = os.path.join(app_dir, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
-                if os.path.isfile(cand):
-                    path, fmt = cand, "antigravity"
-        if not path:
-            brain_glob = _glob.glob(os.path.expanduser("~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl"))
-            if brain_glob:
-                newest = max(brain_glob, key=os.path.getmtime)
-                if (dt.datetime.now().timestamp() - os.path.getmtime(newest)) / 60.0 < 30:
-                    path, fmt = newest, "antigravity"
-        if not path or not os.path.isfile(path):
-            return None
-
-        latest_user_text = ""
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                if fmt == "antigravity":
-                    if o.get("type") == "USER_INPUT":
-                        raw = o.get("content") or ""
-                        m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.DOTALL)
-                        latest_user_text = m.group(1).strip() if m else raw.strip()
-                else:
-                    if o.get("type") != "user":
-                        continue
-                    msg = o.get("message") or {}
-                    c = msg.get("content")
-                    text = (
-                        c if isinstance(c, str)
-                        else " ".join(b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
-                    ).strip()
-                    if not text:
-                        continue
-                    if text.startswith("Base directory for this skill"):
-                        m_arg = re.search(r"^ARGUMENTS:\s*(.+)$", text, re.MULTILINE)
-                        if m_arg:
-                            latest_user_text = f"{latest_user_text} {m_arg.group(1)}".strip()
-                        continue
-                    if not o.get("isMeta") and ("<command-name>" in text or "<command-message>" in text or not text.startswith("<")):
-                        latest_user_text = text
-        if not latest_user_text:
-            return None
-        return bool(USER_HEADLESS_INTENT_RE.search(latest_user_text))
+        return session_transcript.user_requested_headless(USER_HEADLESS_INTENT_RE)
     except Exception:
         return None
 
@@ -2085,6 +2145,8 @@ def main():
         wait_for_child = not args.no_wait
         wait_timeout = float(os.environ.get("SUITE_RUNNER_WAIT_TIMEOUT", "3600"))
         startup_grace = float(os.environ.get("SUITE_RUNNER_STARTUP_GRACE", "20.0"))
+        if enable_lock:
+            mark_device_lock_handoff(device_id, grace_s=max(HANDOFF_GRACE_SECONDS, startup_grace + 10.0))
 
         launched, child_rc, result_text, child_started = _launch_and_wait_terminal(
             device_id=device_id,
@@ -2110,9 +2172,15 @@ def main():
                 print("\n" + result_text, flush=True)
             return child_rc
 
-    # For in-process or terminal-child runs, ensure lock is refreshed with current PID and cleanup registered
+    # For in-process or terminal-child runs, atomically take over / refresh lock with current PID
     if enable_lock:
-        acquire_device_lock(device_id, str(args.target))
+        takeover_owners = {os.getpid()}
+        if inherited_lock_pid:
+            takeover_owners.add(int(inherited_lock_pid))
+        if not acquire_device_lock(device_id, str(args.target), owned_pids=takeover_owners):
+            holder = get_device_lock_info(device_id)
+            holder_pid = (holder or {}).get("pid", "?")
+            sys.exit(f"BLOCKED: Lost device lease on '{device_id}' during startup (now held by PID {holder_pid}).")
         setup_lock_cleanup(device_id)
 
     # Output directory setup

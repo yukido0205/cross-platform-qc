@@ -119,8 +119,10 @@ python3 .agents/skills/verify-issue/scripts/build_bug_report.py \
 ## Running Automated Self-Tests
 
 ```bash
+python3 .agents/skills/maestro-flow-runner/scripts/sync_test_engine.py --check
 python3 -m unittest discover -s .agents/skills/verify-feature/scripts/tests -v
 python3 -m unittest discover -s .agents/skills/verify-issue/scripts/tests -v
+python3 -m unittest discover -s .agents/skills/maestro-flow-runner/scripts/tests -v
 python3 -m unittest discover -s .agents/hooks/tests -v
 ```
 

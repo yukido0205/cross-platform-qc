@@ -25,9 +25,10 @@ Modes:
        cat dump.xml | python3 scripts/maestro-mcp-wrapper.py --filter -
 
 Environment variables:
-  MAESTRO_BIN               Override path to `maestro` binary (default: PATH or ~/.maestro/bin/maestro)
-  MAESTRO_WRAPPER_MAX_NODES Max kept nodes per screen (default: 120; 0 = unlimited)
-  MAESTRO_WRAPPER_RAW       Set to "1" to bypass filtering and pass raw Maestro output through
+  MAESTRO_BIN                  Override path to `maestro` binary (default: PATH or ~/.maestro/bin/maestro)
+  MAESTRO_WRAPPER_MAX_NODES    Max kept nodes per screen (default: 120; 0 = unlimited)
+  MAESTRO_WRAPPER_MAX_INSPECTS Max inspect_screen calls per MCP session (default: 20; 0 = unlimited)
+  MAESTRO_WRAPPER_RAW          Set to "1" to bypass filtering and pass raw Maestro output through
 
 Zero external dependencies (Python 3.8+ stdlib only).
 """
@@ -56,6 +57,7 @@ INSPECT_TOOL_NAMES = frozenset({
 })
 
 DEFAULT_MAX_NODES = 120
+DEFAULT_MAX_INSPECTS = 20
 MAX_TEXT_LEN = 120
 
 _TRUTHY = frozenset({"true", "1", "yes"})
@@ -438,8 +440,45 @@ def resolve_maestro_cmd(explicit_bin: Optional[str] = None, explicit_cmd: Option
     return ["maestro", "mcp"]
 
 
-def run_mcp_proxy(cmd: List[str], max_nodes: Optional[int] = None) -> int:
+def _resolve_max_inspects(explicit: Optional[int] = None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    env_val = os.environ.get("MAESTRO_WRAPPER_MAX_INSPECTS")
+    if env_val is not None:
+        try:
+            return max(0, int(env_val))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_INSPECTS
+
+
+def _append_inspect_budget_warning(msg: Dict[str, Any], count: int, limit: int) -> None:
+    """Prepend a compact 1-line budget warning to an inspect_screen text response."""
+    result = msg.get("result")
+    if not isinstance(result, dict) or result.get("isError") is True:
+        return
+    content = result.get("content")
+    if not isinstance(content, list):
+        return
+    banner = (
+        f"[maestro-mcp-wrapper] WARNING: inspect_screen budget {count}/{limit} used in this session. "
+        "Batch actions into mcp__maestro__run and avoid re-inspecting visited screens.\n"
+    )
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            item["text"] = banner + item["text"]
+            return
+
+
+def run_mcp_proxy(
+    cmd: List[str],
+    max_nodes: Optional[int] = None,
+    max_inspects: Optional[int] = None,
+) -> int:
     """Spawn child Maestro MCP server and transparently filter inspect tool responses."""
+    inspect_limit = _resolve_max_inspects(max_inspects)
+    warn_threshold = max(1, (inspect_limit * 6) // 10) if inspect_limit > 0 else 0
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -461,13 +500,22 @@ def run_mcp_proxy(cmd: List[str], max_nodes: Optional[int] = None) -> int:
         return 127
 
     pending_lock = threading.Lock()
-    pending_inspect_ids: Set[Any] = set()
+    stdout_lock = threading.Lock()
+    pending_inspect_counts: Dict[Any, int] = {}
+    inspect_count = 0
+
+    def _write_stdout(out_line: str) -> None:
+        with stdout_lock:
+            sys.stdout.write(out_line)
+            sys.stdout.flush()
 
     def _forward_client_to_child() -> None:
+        nonlocal inspect_count
         assert proc.stdin is not None
         try:
             for line in sys.stdin:
                 stripped = line.strip()
+                blocked_resp: Optional[Dict[str, Any]] = None
                 if stripped.startswith("{"):
                     try:
                         req = json.loads(stripped)
@@ -479,9 +527,34 @@ def run_mcp_proxy(cmd: List[str], max_nodes: Optional[int] = None) -> int:
                             and _is_inspect_tool(str(req["params"].get("name", "")))
                         ):
                             with pending_lock:
-                                pending_inspect_ids.add(req["id"])
+                                inspect_count += 1
+                                current_count = inspect_count
+                                if inspect_limit > 0 and current_count > inspect_limit:
+                                    blocked_resp = {
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {
+                                            "isError": True,
+                                            "content": [
+                                                {
+                                                    "type": "text",
+                                                    "text": (
+                                                        f"[maestro-mcp-wrapper] CIRCUIT BREAKER: inspect_screen limit "
+                                                        f"({inspect_limit}) reached for this MCP session. Stop exploratory "
+                                                        "loops, batch remaining actions into mcp__maestro__run, or start a "
+                                                        "fresh session (override with MAESTRO_WRAPPER_MAX_INSPECTS=0)."
+                                                    ),
+                                                }
+                                            ],
+                                        },
+                                    }
+                                else:
+                                    pending_inspect_counts[req["id"]] = current_count
                     except Exception:
                         pass
+                if blocked_resp is not None:
+                    _write_stdout(json.dumps(blocked_resp, ensure_ascii=False) + "\n")
+                    continue
                 proc.stdin.write(line)
                 proc.stdin.flush()
         except (BrokenPipeError, OSError):
@@ -501,20 +574,19 @@ def run_mcp_proxy(cmd: List[str], max_nodes: Optional[int] = None) -> int:
                 if stripped.startswith("{"):
                     try:
                         resp = json.loads(stripped)
-                        if isinstance(resp, dict) and "id" in resp and "error" not in resp:
+                        if isinstance(resp, dict) and "id" in resp:
                             req_id = resp["id"]
-                            matched = False
+                            call_num: Optional[int] = None
                             with pending_lock:
-                                if req_id in pending_inspect_ids:
-                                    pending_inspect_ids.discard(req_id)
-                                    matched = True
-                            if matched:
+                                call_num = pending_inspect_counts.pop(req_id, None)
+                            if call_num is not None and "error" not in resp:
                                 _filter_mcp_response_obj(resp, max_nodes=max_nodes)
+                                if inspect_limit > 0 and call_num >= warn_threshold:
+                                    _append_inspect_budget_warning(resp, call_num, inspect_limit)
                                 out_line = json.dumps(resp, ensure_ascii=False) + "\n"
                     except Exception:
                         out_line = line
-                sys.stdout.write(out_line)
-                sys.stdout.flush()
+                _write_stdout(out_line)
         except (BrokenPipeError, OSError):
             pass
 
@@ -554,6 +626,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help=f"Max kept nodes per screen (default: {DEFAULT_MAX_NODES}; 0 = unlimited).",
     )
     parser.add_argument(
+        "--max-inspects",
+        type=int,
+        default=None,
+        help=f"Max inspect_screen calls per MCP session (default: {DEFAULT_MAX_INSPECTS}; 0 = unlimited).",
+    )
+    parser.add_argument(
         "--maestro-bin",
         default=None,
         help="Path to the maestro CLI binary (default: MAESTRO_BIN, PATH, or ~/.maestro/bin/maestro).",
@@ -574,7 +652,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     cmd = resolve_maestro_cmd(explicit_bin=args.maestro_bin, explicit_cmd=args.maestro_cmd)
-    return run_mcp_proxy(cmd, max_nodes=args.max_nodes)
+    return run_mcp_proxy(cmd, max_nodes=args.max_nodes, max_inspects=args.max_inspects)
 
 
 if __name__ == "__main__":

@@ -2,17 +2,21 @@
 """Measures the screen on the booted iOS Simulator against a Figma spec, as numbers, so the agent
 never has to look at a whole screenshot.
 
-  device.py nodes [substr]          one line per usable node: id | text | x,y wxh pt | flags
-  device.py check <spec.tsv>        compare a Figma spec against the screen; exit 1 on any diff
-  device.py crop <id> <out.png>     save just that node's pixels, to look at only when check fails
+  device.py [--device <UDID>] nodes [substr]          one line per usable node: id | text | x,y wxh pt | flags
+  device.py [--device <UDID>] check <spec.tsv>        compare a Figma spec against the screen; exit 1 on any diff
+  device.py [--device <UDID>] crop <id> <out.png>     save just that node's pixels, to look at only when check fails
 
 Stdlib only. The view tree comes from `maestro hierarchy` (bounds in points); pixels from
-`xcrun simctl io <udid> screenshot`. Target: SIMULATOR_UDID env, else the first booted simulator.
+`xcrun simctl io <udid> screenshot`. Supports `--device` / `-s` / `-d` or `SIMULATOR_UDID` (failing fast when
+2+ simulators are booted without an explicit target) and allocates a non-colliding Maestro XCTest driver port.
 """
+from __future__ import annotations
+
 import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -20,21 +24,112 @@ import tempfile
 import zlib
 
 MAESTRO = shutil.which("maestro") or os.path.expanduser("~/.maestro/bin/maestro")
+IOS_DRIVER_BASE_PORT = 22087  # Maestro's default iOS XCTest HTTP/gRPC driver port on 127.0.0.1
+
+TARGET_UDID: str | None = None
+EXPLICIT_DRIVER_PORT: int | None = None
+_RESOLVED_UDID: str | None = None
 
 
-def udid():
-    if os.environ.get("SIMULATOR_UDID"):
-        return os.environ["SIMULATOR_UDID"]
-    data = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"],
-                                     capture_output=True, text=True, check=True).stdout)
-    booted = [d["udid"] for devs in data["devices"].values() for d in devs if d.get("state") == "Booted"]
+def list_booted_simulators() -> list[str]:
+    """Return UDIDs of all currently booted iOS Simulators."""
+    data = json.loads(
+        subprocess.run(
+            ["xcrun", "simctl", "list", "devices", "booted", "-j"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        or "{}"
+    )
+    return [d["udid"] for devs in data.get("devices", {}).values() for d in devs if d.get("state") == "Booted" and d.get("udid")]
+
+
+def resolve_device_udid(explicit_udid: str | None = None) -> str:
+    """Resolve target Simulator UDID from `--device`, `SIMULATOR_UDID`, or single booted simulator."""
+    cand = (explicit_udid or TARGET_UDID or os.environ.get("SIMULATOR_UDID") or "").strip()
+    if cand:
+        return cand
+    booted = list_booted_simulators()
     if not booted:
         sys.exit("BLOCKED: no booted iOS Simulator")
+    if len(booted) > 1:
+        sys.exit(
+            f"BLOCKED: multiple booted iOS Simulators ({', '.join(booted)}); "
+            "pass --device <UDID> (or -s <UDID>) or set SIMULATOR_UDID"
+        )
     return booted[0]
 
 
+def udid() -> str:
+    global _RESOLVED_UDID
+    if not _RESOLVED_UDID:
+        _RESOLVED_UDID = resolve_device_udid()
+    return _RESOLVED_UDID
+
+
+def _is_host_port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.05)
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def preferred_driver_port_for_udid(target_udid: str, booted_udids: list[str] | None = None) -> int:
+    """Derive deterministic per-simulator Maestro driver port (`22087`, `22088`, ... across sorted booted UDIDs)."""
+    active = sorted(set(booted_udids or []))
+    if target_udid in active:
+        return IOS_DRIVER_BASE_PORT + active.index(target_udid)
+    if len(active) <= 1 and (not active or target_udid == active[0]):
+        return IOS_DRIVER_BASE_PORT
+    return IOS_DRIVER_BASE_PORT + (zlib.crc32(target_udid.upper().encode("utf-8")) % 90) + 1
+
+
+def resolve_driver_host_port(
+    target_udid: str,
+    explicit_port: int | None = None,
+    booted_udids: list[str] | None = None,
+    taken_ports: set[int] | None = None,
+) -> int:
+    """Select a deterministic, non-colliding Maestro XCTest driver port for `target_udid`."""
+    if explicit_port is not None:
+        return int(explicit_port)
+    if EXPLICIT_DRIVER_PORT is not None:
+        return int(EXPLICIT_DRIVER_PORT)
+    env_port = (os.environ.get("MAESTRO_DRIVER_HOST_PORT") or "").strip()
+    if env_port:
+        return int(env_port)
+
+    active = list_booted_simulators() if booted_udids is None else booted_udids
+    reserved = set(taken_ports or set())
+    preferred = preferred_driver_port_for_udid(target_udid, active)
+    if preferred not in reserved:
+        return preferred
+
+    sibling_ports = {
+        preferred_driver_port_for_udid(other, active)
+        for other in active
+        if other != target_udid
+    } | reserved
+    for cand in range(IOS_DRIVER_BASE_PORT, IOS_DRIVER_BASE_PORT + 100):
+        if cand not in sibling_ports and _is_host_port_free(cand):
+            return cand
+    return preferred
+
+
+def maestro_hierarchy_cmd(target_udid: str | None = None, booted_udids: list[str] | None = None) -> list[str]:
+    """Build the `maestro [--driver-host-port <port>] --device <udid> hierarchy` command."""
+    resolved_udid = target_udid or udid()
+    port = resolve_driver_host_port(resolved_udid, booted_udids=booted_udids)
+    has_explicit_port = EXPLICIT_DRIVER_PORT is not None or bool((os.environ.get("MAESTRO_DRIVER_HOST_PORT") or "").strip())
+    cmd = [MAESTRO]
+    if has_explicit_port or port != IOS_DRIVER_BASE_PORT:
+        cmd.extend(["--driver-host-port", str(port)])
+    cmd.extend(["--device", resolved_udid, "hierarchy"])
+    return cmd
+
+
 def dump():
-    out = subprocess.run([MAESTRO, "--device", udid(), "hierarchy"], capture_output=True, text=True).stdout
+    out = subprocess.run(maestro_hierarchy_cmd(), capture_output=True, text=True).stdout
     start = out.find("{")  # maestro may print a banner before the JSON
     if start < 0:
         sys.exit("maestro hierarchy returned no JSON:\n" + out[-400:])
@@ -110,7 +205,8 @@ def screencap():
     """Returns (width, height, rgba bytes) of a fresh simulator screenshot."""
     path = os.path.join(tempfile.mkdtemp(), "screen.png")
     subprocess.run(["xcrun", "simctl", "io", udid(), "screenshot", path], capture_output=True, check=True)
-    return decode_png(open(path, "rb").read())
+    with open(path, "rb") as fh:
+        return decode_png(fh.read())
 
 
 def decode_png(data):
@@ -181,7 +277,9 @@ def cmd_check(spec_path):
     tol = 1 / scale  # one physical pixel, in points
     fails = 0
     print(f"scale @{scale:.0f}x, tolerance {tol:.2f}pt")
-    for line in open(spec_path):
+    with open(spec_path, encoding="utf-8") as spec_fh:
+        spec_lines = list(spec_fh)
+    for line in spec_lines:
         if not line.strip() or line.startswith("#"):
             continue
         rid, prop, expected, *_ = line.rstrip("\n").split("\t")
@@ -236,12 +334,45 @@ def cmd_crop(rid, out):
     chunk = lambda tag, data: struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", r - l, b - t, 8, 6, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
-    open(out, "wb").write(png)
+    with open(out, "wb") as out_fh:
+        out_fh.write(png)
     print(f"{out}  {r - l}×{b - t}px")
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str | None, int | None, list[str]]:
+    """Extract `--device`/`-s`/`-d` and `--driver-port` anywhere in `argv`, returning `(udid, port, rest)`."""
+    target_udid: str | None = None
+    driver_port: int | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--device", "-s", "-d"):
+            if i + 1 >= len(argv):
+                sys.exit(f"device.py: {arg} requires a simulator UDID")
+            target_udid = argv[i + 1]
+            i += 2
+        elif arg.startswith("--device="):
+            target_udid = arg.split("=", 1)[1]
+            i += 1
+        elif arg == "--driver-port":
+            if i + 1 >= len(argv):
+                sys.exit("device.py: --driver-port requires a TCP port")
+            driver_port = int(argv[i + 1])
+            i += 2
+        elif arg.startswith("--driver-port="):
+            driver_port = int(arg.split("=", 1)[1])
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return target_udid, driver_port, rest
 
 
 if __name__ == "__main__":
     cmds = {"nodes": cmd_nodes, "check": cmd_check, "crop": cmd_crop}
-    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+    TARGET_UDID, EXPLICIT_DRIVER_PORT, pos_args = parse_cli_args(sys.argv[1:])
+    _RESOLVED_UDID = None
+    if not pos_args or pos_args[0] not in cmds:
         sys.exit(__doc__)
-    cmds[sys.argv[1]](*sys.argv[2:])
+    cmds[pos_args[0]](*pos_args[1:])

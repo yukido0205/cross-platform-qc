@@ -14,8 +14,16 @@ import datetime as dt
 import glob
 import json
 import os
-import re
 import sys
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    import session_transcript
+except Exception:
+    session_transcript = None  # type: ignore[assignment]
 
 from workdir import token_mark
 
@@ -24,70 +32,21 @@ MARK = str(token_mark())  # in the kit work folder, never the repo
 
 def detect_transcript():
     """Detects whether running inside Antigravity or Claude Code, returning (path, format, warning)."""
-    # Claude Code sets CLAUDECODE=1 in every shell it starts; checking it first keeps a recently used
-    # Antigravity transcript from being measured instead of this session.
-    if os.environ.get("CLAUDECODE") == "1":
-        return claude_transcript()
-
-    # 1. Antigravity environment
-    conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", os.path.expanduser("~/.gemini/antigravity"))
-    if conv_id and app_dir:
-        t_path = os.path.join(app_dir, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
-        if os.path.isfile(t_path):
-            return t_path, "antigravity", None
-
-    # Also search recent brain folders if env vars not exported
-    brain_glob = glob.glob(os.path.expanduser("~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl"))
-    if brain_glob:
-        newest_brain = max(brain_glob, key=os.path.getmtime)
-        # If modified in the last 30 minutes, it's our active session
-        if time_diff_minutes(newest_brain) < 30:
-            return newest_brain, "antigravity", None
-
-    # 2. Claude Code environment
-    return claude_transcript()
+    if session_transcript is None:
+        return None, "unknown", None
+    return session_transcript.detect_transcript()
 
 
 def claude_transcript():
-    # Prefer explicit transcript path or session ID from environment if available
-    env_path = os.environ.get("CLAUDE_TRANSCRIPT_PATH")
-    if env_path and os.path.isfile(env_path):
-        return env_path, "claude", None
-
-    proj = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
-    for env_key in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-        sid = os.environ.get(env_key)
-        if sid:
-            candidate = os.path.join(proj, f"{sid}.jsonl")
-            if os.path.isfile(candidate):
-                return candidate, "claude", None
-
-    files = glob.glob(proj + "/*.jsonl")
-    if files:
-        files.sort(key=os.path.getmtime, reverse=True)
-        chosen = files[0]
-        chosen_mtime = os.path.getmtime(chosen)
-        # Warn if multiple transcripts in the same project were modified recently (within 5 minutes of the newest)
-        concurrent = [
-            os.path.basename(f) for f in files[1:]
-            if abs(chosen_mtime - os.path.getmtime(f)) < 300 and time_diff_minutes(f) < 15
-        ]
-        warn = None
-        if concurrent:
-            warn = (
-                f"WARNING: multiple recently active transcripts in project folder "
-                f"(picked {os.path.basename(chosen)}; also active: {', '.join(concurrent[:3])})"
-            )
-        return chosen, "claude", warn
-    return None, "unknown", None
+    if session_transcript is None:
+        return None, "unknown", None
+    return session_transcript.claude_transcript()
 
 
 def time_diff_minutes(path):
-    try:
-        return (os.path.getmtime(path) - dt.datetime.now().timestamp()) / -60.0
-    except Exception:
+    if session_transcript is None:
         return 999999
+    return session_transcript.time_diff_minutes(path)
 
 
 def transcript():
@@ -111,36 +70,38 @@ def history(path, fmt):
     typed, last_ctx, last_user_ts = 0, 0, ""
 
     if fmt == "antigravity":
-        for line in open(path):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get("type") == "PLANNER_RESPONSE" and (o.get("input_tokens") or o.get("output_tokens")):
-                last_ctx = o.get("input_tokens", 0) + o.get("cache_read_tokens", 0) + o.get("cache_write_tokens", 0)
-            if o.get("type") == "USER_INPUT":
-                typed += 1
-                if o.get("created_at"):
-                    last_user_ts = o["created_at"]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") == "PLANNER_RESPONSE" and (o.get("input_tokens") or o.get("output_tokens")):
+                    last_ctx = o.get("input_tokens", 0) + o.get("cache_read_tokens", 0) + o.get("cache_write_tokens", 0)
+                if o.get("type") == "USER_INPUT":
+                    typed += 1
+                    if o.get("created_at"):
+                        last_user_ts = o["created_at"]
     else:
-        for line in open(path):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            m = o.get("message", {})
-            if o.get("type") == "assistant" and m.get("usage"):
-                last_ctx = ctx(m["usage"])
-            if o.get("type") != "user" or o.get("isMeta"):
-                continue
-            c = m.get("content")
-            text = c if isinstance(c, str) else " ".join(
-                b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
-            text = text.strip()
-            if is_user_prompt(text):
-                typed += 1
-                if o.get("timestamp"):
-                    last_user_ts = o["timestamp"]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                m = o.get("message", {})
+                if o.get("type") == "assistant" and m.get("usage"):
+                    last_ctx = ctx(m["usage"])
+                if o.get("type") != "user" or o.get("isMeta"):
+                    continue
+                c = m.get("content")
+                text = c if isinstance(c, str) else " ".join(
+                    b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+                text = text.strip()
+                if is_user_prompt(text):
+                    typed += 1
+                    if o.get("timestamp"):
+                        last_user_ts = o["timestamp"]
 
     return typed, last_ctx, last_user_ts
 
@@ -148,44 +109,49 @@ def history(path, fmt):
 def calls(path, since, fmt, until=None):
     merged = []
     if fmt == "antigravity":
-        for line in open(path):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get("type") != "PLANNER_RESPONSE" or not (o.get("input_tokens") or o.get("output_tokens")):
-                continue
-            created_at = o.get("created_at", "")
-            if since and created_at and created_at < since:
-                continue
-            if until and created_at and created_at > until:
-                continue
-            tools = [tc.get("name") for tc in o.get("tool_calls", []) if isinstance(tc, dict) and "name" in tc]
-            merged.append({
-                "usage": {
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") != "PLANNER_RESPONSE" or not (o.get("input_tokens") or o.get("output_tokens")):
+                    continue
+                created_at = o.get("created_at", "")
+                if since and created_at and created_at < since:
+                    continue
+                if until and created_at and created_at > until:
+                    continue
+                tools = [tc.get("name") for tc in o.get("tool_calls", []) if isinstance(tc, dict) and "name" in tc]
+                usage = {
                     "input_tokens": o.get("input_tokens", 0),
                     "cache_read_input_tokens": o.get("cache_read_tokens", 0),
                     "cache_creation_input_tokens": o.get("cache_write_tokens", 0),
                     "output_tokens": o.get("output_tokens", 0),
-                },
-                "tools": tools,
-            })
+                }
+                if o.get("thinking_tokens"):
+                    usage["output_tokens_details"] = {"thinking_tokens": o.get("thinking_tokens", 0)}
+                merged.append({
+                    "usage": usage,
+                    "tools": tools,
+                })
     else:
         id_map = {}
-        for line in open(path):
-            try:
-                o = json.loads(line)
-            except Exception:
-                continue
-            if o.get("type") != "assistant" or o.get("timestamp", "") < since:
-                continue
-            if until and o.get("timestamp", "") > until:
-                continue
-            m = o.get("message", {})
-            if not m.get("usage"):
-                continue
-            c = id_map.setdefault(m["id"], {"usage": m["usage"], "tools": []})
-            c["tools"] += [b["name"] for b in m.get("content", []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") != "assistant" or o.get("timestamp", "") < since:
+                    continue
+                if until and o.get("timestamp", "") > until:
+                    continue
+                m = o.get("message", {})
+                if not m.get("usage"):
+                    continue
+                c = id_map.setdefault(m["id"], {"usage": m["usage"], "tools": []})
+                c["tools"] += [b["name"] for b in m.get("content", []) if isinstance(b, dict) and b.get("type") == "tool_use"]
         merged = list(id_map.values())
 
     return merged
@@ -193,12 +159,22 @@ def calls(path, since, fmt, until=None):
 
 def subagent_calls(main_path, since, fmt, until=None):
     """Returns list of (agent_name, calls_list) for each subagent transcript active in [since, until]."""
-    if not main_path or fmt != "claude":
+    if not main_path:
+        return []
+    result = []
+    if fmt == "antigravity":
+        if session_transcript is None:
+            return []
+        for agent_name, sf in session_transcript.discover_antigravity_subagents(main_path):
+            sc = calls(sf, since, "antigravity", until)
+            if sc:
+                result.append((agent_name, sc))
+        return result
+    if fmt != "claude":
         return []
     sub_dir = os.path.join(os.path.splitext(main_path)[0], "subagents")
     if not os.path.isdir(sub_dir):
         return []
-    result = []
     for sf in sorted(glob.glob(os.path.join(sub_dir, "*.jsonl"))):
         sc = calls(sf, since, fmt, until)
         if sc:
@@ -272,10 +248,12 @@ def cmd_start():
 def cmd_report(out, until=None):
     if not os.path.isfile(MARK):
         sys.exit(f"No token-start mark at {MARK} — run `token-usage.py start` first.")
-    mark = json.load(open(MARK))
+    with open(MARK, encoding="utf-8") as mf:
+        mark = json.load(mf)
     if not mark.get("file") or not os.path.isfile(mark["file"]):
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        open(out, "w").write("# E2E test run — token usage\n\nToken tracking not available in current environment.\n")
+        with open(out, "w", encoding="utf-8") as out_f:
+            out_f.write("# E2E test run — token usage\n\nToken tracking not available in current environment.\n")
         print(f"token tracking skipped in this environment\n→ {out}")
         return
 
@@ -309,7 +287,8 @@ def cmd_report(out, until=None):
             "Zero LLM API calls were made during this run (100% native execution).",
         ]
         os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        open(out, "w").write("\n".join(lines) + "\n")
+        with open(out, "w", encoding="utf-8") as out_f:
+            out_f.write("\n".join(lines) + "\n")
         print(f"0 calls · 0 tokens (native execution)\n→ {out}")
         return
 
@@ -387,7 +366,8 @@ def cmd_report(out, until=None):
         + (f" {compacted} compaction(s) during the run; growth across them is not charged." if compacted else ""),
     ]
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    open(out, "w").write("\n".join(lines) + "\n")
+    with open(out, "w", encoding="utf-8") as out_f:
+        out_f.write("\n".join(lines) + "\n")
     top = ", ".join(f"{t} {total:,}" for t, (_, total) in rows[:3])
     print(f"carried-in context {carried * 100 // all_in}% of input (start {start_c:,} × {len(cs)} calls)")
     print(f"{calls_label} · output {tot('output_tokens'):,} · cache read {tot('cache_read_input_tokens'):,} · top: {top}\n→ {out}")

@@ -28,6 +28,15 @@ import sys
 import time
 from pathlib import Path
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+try:
+    import session_transcript
+except Exception:
+    session_transcript = None  # type: ignore[assignment]
+
 import sim_lease
 import terminal_launch
 from failure_digest import write_digest
@@ -40,7 +49,24 @@ MAESTRO_BIN_DIR = os.path.expanduser("~/.maestro/bin")
 os.environ["PATH"] = f"{MAESTRO_BIN_DIR}:{os.environ.get('PATH', '')}"
 MAESTRO = shutil.which("maestro") or os.path.join(MAESTRO_BIN_DIR, "maestro")
 DEFAULT_BUNDLE_ID = os.environ.get("IOS_BUNDLE_ID", "")
-APP_PROCESS = os.environ.get("IOS_APP_PROCESS", "")
+
+
+def resolve_app_process(device_id: str, bundle_id: str) -> str:
+    """Resolve the installed app's CFBundleExecutable name on the simulator, falling back to bundle_id suffix."""
+    env_proc = os.environ.get("IOS_APP_PROCESS", "").strip()
+    if env_proc:
+        return env_proc
+    try:
+        res = subprocess.run(
+            ["xcrun", "simctl", "get_app_container", device_id, bundle_id, "app"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return sim_lease.app_process_name(Path(res.stdout.strip()))
+    except Exception:
+        pass
+    return bundle_id.rsplit(".", 1)[-1] if bundle_id else "App"
 
 
 def run_simctl(*args, binary=False, check=True):
@@ -92,7 +118,7 @@ def run_preflight_checks(device_id, bundle_id, required_envs=None, mock_gps=None
     if res.returncode != 0:
         errors.append(
             f"App '{bundle_id}' is NOT installed on the simulator.\n"
-            f"   👉 Build for the simulator and re-run with `--install <path/to/App.app>`\n"
+            f"   👉 Build for the simulator with `-derivedDataPath /tmp/ios-sdlc-derived-data` (or `scripts/xcode-build.py`), then re-run with `--install`\n"
             f"      (installs onto leased simulator {device_id} only)."
         )
     else:
@@ -188,19 +214,18 @@ def reset_app_state(bundle_id, device_id, skip_launch=False):
         pass
 
 
-def find_crash_report(since):
-    """Newest app crash report written after `since` (epoch seconds), else ''."""
-    if not APP_PROCESS:
-        return ""
+def find_crash_report(since, app_process: str = ""):
+    """Newest app crash report (.ips) written after `since` (epoch seconds), else ''."""
     reports_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+    pattern = f"{app_process}*.ips" if app_process else "*.ips"
     try:
-        hits = [p for p in reports_dir.glob(f"{APP_PROCESS}*.ips") if p.stat().st_mtime >= since]
+        hits = [p for p in reports_dir.glob(pattern) if p.stat().st_mtime >= since]
     except Exception:
         return ""
     return str(max(hits, key=lambda p: p.stat().st_mtime)) if hits else ""
 
 
-def capture_failure_artifacts(device_id, output_debug_dir, ac_code, since=0.0):
+def capture_failure_artifacts(device_id, output_debug_dir, ac_code, since=0.0, app_process: str = ""):
     """Captures screenshot, Maestro view hierarchy and a unified-log slice upon test failure."""
     os.makedirs(output_debug_dir, exist_ok=True)
     ts = dt.datetime.now().strftime("%H%M%S")
@@ -219,8 +244,10 @@ def capture_failure_artifacts(device_id, output_debug_dir, ac_code, since=0.0):
         pass
 
     try:
-        out = run_simctl("spawn", device_id, "log", "show", "--last", "2m", "--style", "compact",
-                         "--predicate", f'process == "{APP_PROCESS}"', check=False)
+        log_args = ["spawn", device_id, "log", "show", "--last", "2m", "--style", "compact"]
+        if app_process:
+            log_args.extend(["--predicate", f'process == "{app_process}"'])
+        out = run_simctl(*log_args, check=False)
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("\n".join(out.splitlines()[-250:]))
     except Exception:
@@ -230,7 +257,7 @@ def capture_failure_artifacts(device_id, output_debug_dir, ac_code, since=0.0):
         "screenshot": screenshot_path if img_captured else "",
         "hierarchy": hierarchy_path if os.path.exists(hierarchy_path) and os.path.getsize(hierarchy_path) > 0 else "",
         "logcat": log_path if os.path.exists(log_path) else "",
-        "crash_report": find_crash_report(since) if since else "",
+        "crash_report": find_crash_report(since, app_process) if since else "",
     }
 
 
@@ -458,72 +485,10 @@ def _user_requested_headless():
     False if the user prompt did not request it, or None if no session transcript is active."""
     if os.environ.get("SUITE_RUNNER_ALLOW_HEADLESS") == "1":
         return True
+    if session_transcript is None:
+        return None
     try:
-        import glob as _glob
-        path, fmt = None, "unknown"
-        env_path = os.environ.get("CLAUDE_TRANSCRIPT_PATH")
-        if env_path and os.path.isfile(env_path):
-            path, fmt = env_path, "claude"
-        elif os.environ.get("CLAUDECODE") == "1":
-            proj = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()))
-            for k in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-                sid = os.environ.get(k)
-                if sid and os.path.isfile(os.path.join(proj, f"{sid}.jsonl")):
-                    path, fmt = os.path.join(proj, f"{sid}.jsonl"), "claude"
-                    break
-            if not path:
-                files = _glob.glob(proj + "/*.jsonl")
-                if files:
-                    path, fmt = max(files, key=os.path.getmtime), "claude"
-        if not path:
-            conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", os.path.expanduser("~/.gemini/antigravity"))
-            if conv_id and app_dir:
-                cand = os.path.join(app_dir, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
-                if os.path.isfile(cand):
-                    path, fmt = cand, "antigravity"
-        if not path:
-            brain_glob = _glob.glob(os.path.expanduser("~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl"))
-            if brain_glob:
-                newest = max(brain_glob, key=os.path.getmtime)
-                if (dt.datetime.now().timestamp() - os.path.getmtime(newest)) / 60.0 < 30:
-                    path, fmt = newest, "antigravity"
-        if not path or not os.path.isfile(path):
-            return None
-
-        latest_user_text = ""
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    o = json.loads(line)
-                except Exception:
-                    continue
-                if fmt == "antigravity":
-                    if o.get("type") == "USER_INPUT":
-                        raw = o.get("content") or ""
-                        m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.DOTALL)
-                        latest_user_text = m.group(1).strip() if m else raw.strip()
-                else:
-                    if o.get("type") != "user":
-                        continue
-                    msg = o.get("message") or {}
-                    c = msg.get("content")
-                    text = (
-                        c if isinstance(c, str)
-                        else " ".join(b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
-                    ).strip()
-                    if not text:
-                        continue
-                    if text.startswith("Base directory for this skill"):
-                        m_arg = re.search(r"^ARGUMENTS:\s*(.+)$", text, re.MULTILINE)
-                        if m_arg:
-                            latest_user_text = f"{latest_user_text} {m_arg.group(1)}".strip()
-                        continue
-                    if not o.get("isMeta") and ("<command-name>" in text or "<command-message>" in text or not text.startswith("<")):
-                        latest_user_text = text
-        if not latest_user_text:
-            return None
-        return bool(USER_HEADLESS_INTENT_RE.search(latest_user_text))
+        return session_transcript.user_requested_headless(USER_HEADLESS_INTENT_RE)
     except Exception:
         return None
 
@@ -534,7 +499,8 @@ def main():
     parser.add_argument("-m", "--mode", choices=["repro", "step", "regression", "smoke"], help="Execution mode preset (repro, step, regression, smoke)")
     parser.add_argument(
         "--install", nargs="?", const="auto", default=None, metavar="APP_PATH",
-        help="Install the app .app bundle onto the leased simulator first (pass path or set IOS_APP_DERIVED_DATA)",
+        help="Install the app onto the leased simulator first (default: newest simulator *.app "
+             "under /tmp/ios-sdlc-derived-data or DerivedData)",
     )
     parser.add_argument("--resume", action="store_true", help="Resume from previous checkpoint")
     parser.add_argument("--fail-fast", nargs="?", const=1, type=int, help="Stop after N failures (default 1)")
@@ -690,13 +656,14 @@ def main():
         atexit.register(lambda: None if lock_handed_off else sim_lease.release(device_id))
 
     if args.install:
-        app = sim_lease.install_app(device_id, args.install)
+        app = sim_lease.install_app(device_id, args.install, bundle_id=args.app_pkg or None)
         if not args.app_pkg:
             args.app_pkg = sim_lease.app_bundle_id(app)
     if not args.app_pkg:
         args.app_pkg = DEFAULT_BUNDLE_ID
     if not args.app_pkg:
         sys.exit("BLOCKED: No bundle id detected. Set literal `appId:` in flows, pass --bundle-id, or set IOS_BUNDLE_ID.")
+    app_process = resolve_app_process(device_id, args.app_pkg)
 
     if not args.skip_preflight:
         req_envs = [e.strip() for e in args.require_env.split(",")] if args.require_env else None
@@ -735,6 +702,12 @@ def main():
 
         divider = "═" * 70
         wait_for_child = not args.no_wait
+        startup_grace = float(os.environ.get("SUITE_RUNNER_STARTUP_GRACE", "20"))
+        if enable_lock:
+            sim_lease.mark_handoff(
+                device_id,
+                grace_s=max(sim_lease.HANDOFF_GRACE_SECONDS, startup_grace + 10.0),
+            )
         launched, rc, result_text, child_started = terminal_launch.launch_and_wait(
             child_cmd, os.getcwd(),
             banner=f"{divider}\n🔄 [{dt.datetime.now().strftime('%H:%M:%S')}] E2E RUN ({device_id}): {args.target}\n{divider}",
@@ -754,7 +727,7 @@ def main():
             wait=wait_for_child,
             prefer_new=args.new_terminal,
             timeout_s=float(os.environ.get("SUITE_RUNNER_WAIT_TIMEOUT", "3600")),
-            startup_grace_s=float(os.environ.get("SUITE_RUNNER_STARTUP_GRACE", "20")),
+            startup_grace_s=startup_grace,
         )
         if launched:
             lock_handed_off = True
@@ -768,9 +741,15 @@ def main():
                 print("\n" + result_text, flush=True)
             return rc
 
-    # In-process or Terminal-child run: (re)write the lease under this PID and release it on exit.
+    # In-process or Terminal-child run: atomically take over / refresh the lease under this PID and release on exit.
     if enable_lock:
-        sim_lease.acquire(device_id, str(args.target))
+        takeover_owners = {os.getpid()}
+        if inherited_pid:
+            takeover_owners.add(int(inherited_pid))
+        if not sim_lease.acquire(device_id, str(args.target), owned_pids=takeover_owners):
+            holder = sim_lease.lock_info(device_id)
+            holder_pid = (holder or {}).get("pid", "?")
+            sys.exit(f"BLOCKED: Lost simulator lease on '{device_id}' during startup (now held by PID {holder_pid}).")
         sim_lease.register_cleanup(device_id)
 
     # Output directory setup
@@ -878,7 +857,7 @@ def main():
             # Known overlay → dismiss + ONE warm retry, never a terminate (keeps "seen" flags intact).
             artifacts, dismiss_note, dismissed_rule = None, "", ""
             if not run_res["passed"]:
-                artifacts = capture_failure_artifacts(device_id, debug_dir, ac, since=flow_start)
+                artifacts = capture_failure_artifacts(device_id, debug_dir, ac, since=flow_start, app_process=app_process)
                 dismissed, rule_name = try_dismiss_overlay(
                     maestro_bin, device_id, args.app_pkg, artifacts.get("hierarchy", ""),
                     flow_path, popup_rules, debug_dir, ac)
@@ -908,7 +887,7 @@ def main():
             else:
                 session_failed_count += 1
                 if artifacts is None:
-                    artifacts = capture_failure_artifacts(device_id, debug_dir, ac, since=flow_start)
+                    artifacts = capture_failure_artifacts(device_id, debug_dir, ac, since=flow_start, app_process=app_process)
                 likely_cause, overlay_hints, failed_cmd = classify_failure(
                     run_res["error_summary"], artifacts.get("hierarchy", ""), artifacts.get("crash_report", ""),
                     debug_dir)

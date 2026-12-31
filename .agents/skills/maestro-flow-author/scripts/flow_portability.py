@@ -12,6 +12,14 @@ from typing import Optional
 
 EMAIL_LITERAL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 PHONE_LITERAL = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
+UUID_LITERAL = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+RECORD_ID_LITERAL = re.compile(
+    r"(?<!\w)(?:#\d{5,}|(?:ORD|INV|TXN|TRX|PAY|REQ|USR|ACC|BK|JOB|ID)[-_]\d{4,})(?!\w)",
+    re.IGNORECASE,
+)
+LONG_NUMERIC_ID = re.compile(r"(?<!\w)\d{7,}(?!\w)")
 REGEX_HINT = re.compile(r"(\.\*|\.\+|\\d|\\w|\\s|\[[^\]]+\]|\^|\$)")
 SAFE_EMAIL_DOMAINS = {"example.com", "example.org", "example.net", "test.local"}
 LIST_CMD = re.compile(r"^(\s*)-\s*([A-Za-z0-9_]+)\s*:(.*)$")
@@ -19,8 +27,10 @@ TEXT_KEY = re.compile(r"^(\s*)text\s*:(.*)$")
 # Typed or printed values, not selectors: a test account email typed into a field is fine.
 NON_SELECTOR_COMMANDS = {"inputText", "echo", "eraseText", "setLocation", "evalScript"}
 SELECTOR_SHORTHAND_COMMANDS = {"assertVisible", "assertNotVisible", "tapOn", "longPressOn", "doubleTapOn"}
-PORTABILITY_HINT = ("Prefer the accessibility id + index, copyTextFrom + ${maestro.copiedText}, a regex, "
-                    "or ${ENV_VAR} so the flow runs on any account/device.")
+PORTABILITY_HINT = (
+    "Prefer structural `id` + `index: 0`, `copyTextFrom` + `${maestro.copiedText}`, a regex, "
+    "or `${ENV_VAR}` so the flow runs on any QA account or simulator."
+)
 
 
 def strip_yaml_comment(raw: str) -> str:
@@ -110,12 +120,21 @@ def _account_literal(value: str) -> Optional[str]:
     email_m = EMAIL_LITERAL.search(value)
     if email_m and email_m.group(1).lower() not in SAFE_EMAIL_DOMAINS:
         return f"hardcoded email '{email_m.group(0)}'"
+    uuid_m = UUID_LITERAL.search(value)
+    if uuid_m:
+        return f"hardcoded UUID '{uuid_m.group(0)}'"
+    rec_m = RECORD_ID_LITERAL.search(value)
+    if rec_m:
+        return f"hardcoded record ID '{rec_m.group(0)}'"
     for phone_m in PHONE_LITERAL.finditer(value):
         candidate = phone_m.group(0).strip()
         if ":" in candidate or candidate.count(".") >= 2:  # times, version strings
             continue
         if 9 <= len(re.sub(r"\D", "", candidate)) <= 15:
             return f"hardcoded phone-like literal '{candidate}'"
+    num_id_m = LONG_NUMERIC_ID.search(value)
+    if num_id_m:
+        return f"hardcoded numeric record ID '{num_id_m.group(0)}'"
     return None
 
 
