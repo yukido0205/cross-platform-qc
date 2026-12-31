@@ -271,6 +271,68 @@ def setup_lock_cleanup(device_id: str):
         pass
 
 
+def _filter_devices_by_allowed_avds(devices: list[str]) -> list[str]:
+    """Filter active emulator serials against `ANDROID_SDLC_ALLOWED_AVDS` or `workflow-profile.json` `allowed_avds`."""
+    allowed_raw = os.environ.get("ANDROID_SDLC_ALLOWED_AVDS", "").strip()
+    allowed: list[str] = [a.strip() for a in allowed_raw.split(",") if a.strip()] if allowed_raw else []
+    if not allowed:
+        for cand in (
+            os.environ.get("AGENTIC_SDLC_PROFILE", ""),
+            str(Path.cwd() / ".agents" / "workflow-profile.json"),
+            str(Path.cwd() / ".claude" / "workflow-profile.json"),
+        ):
+            if cand and Path(cand).is_file():
+                try:
+                    data = json.loads(Path(cand).read_text(encoding="utf-8"))
+                    mg = data.get("machine_gate") if isinstance(data, dict) else None
+                    if isinstance(mg, dict) and isinstance(mg.get("allowed_avds"), list):
+                        allowed = [str(x).strip() for x in mg["allowed_avds"] if str(x).strip()]
+                        break
+                except Exception:
+                    pass
+    if not allowed:
+        return devices
+
+    allowed_set = set(allowed)
+    matched: list[str] = []
+    for serial in devices:
+        if not serial.startswith("emulator-"):
+            continue
+        try:
+            avd_out = run_adb("-s", serial, "emu", "avd", "name", check=False)
+            avd_name = (avd_out.splitlines()[0].strip() if avd_out.strip() else "")
+            if avd_name in allowed_set:
+                matched.append(serial)
+        except Exception:
+            continue
+    return matched
+
+
+@contextlib.contextmanager
+def _optional_cross_stack_machine_gate(label: str):
+    """Acquire `agentic-sdlc-core` `machine_gate(stack='android')` after device lease if Core is available (`NoHoldAndWait`)."""
+    if os.environ.get("AGENTIC_SDLC_DISABLE_CORE") == "1" or os.environ.get("SUITE_RUNNER_NO_MACHINE_GATE") == "1":
+        yield
+        return
+    repo_scripts = Path(_SCRIPT_DIR).resolve().parents[2] / "scripts"
+    bridge_py = repo_scripts / "sdlc_core_bridge.py"
+    if not bridge_py.is_file():
+        yield
+        return
+    added = False
+    if str(repo_scripts) not in sys.path:
+        sys.path.insert(0, str(repo_scripts))
+        added = True
+    try:
+        import sdlc_core_bridge as _scb
+
+        with _scb.optional_machine_gate("android", label=label):
+            yield
+    finally:
+        if added and str(repo_scripts) in sys.path:
+            sys.path.remove(str(repo_scripts))
+
+
 def detect_device(device_arg=None, target="", enable_lock=True, inherited_lock_pid=None):
     """Detects connected device ID, atomically auto-leases a free device if multiple exist, or validates the provided one."""
     env_serial = os.environ.get("ANDROID_SERIAL")
@@ -288,6 +350,12 @@ def detect_device(device_arg=None, target="", enable_lock=True, inherited_lock_p
     devices = [l.split()[0] for l in lines if "\tdevice" in l]
     if not devices:
         sys.exit("BLOCKED: No Android device/emulator found via `adb devices`. Please start one.")
+
+    if not explicit_device:
+        filtered_devices = _filter_devices_by_allowed_avds(devices)
+        if not filtered_devices:
+            sys.exit("BLOCKED: No running Android emulator matched configured `allowed_avds` policy.")
+        devices = filtered_devices
 
     if not enable_lock:
         if explicit_device:
@@ -2247,6 +2315,8 @@ def main():
     with open(progress_log, "a", encoding="utf-8") as f:
         f.write(f"{overlay_init_line}\n")
 
+    _mg_stack = contextlib.ExitStack()
+    _mg_stack.enter_context(_optional_cross_stack_machine_gate(f"maestro-android:{device_id}"))
     try:
         for idx, flow in enumerate(flows, start=1):
             ac = flow["ac"]
@@ -2435,6 +2505,8 @@ def main():
         print(msg, flush=True)
         with open(progress_log, "a", encoding="utf-8") as f:
             f.write(f"{msg.strip()}\n")
+    finally:
+        _mg_stack.close()
 
     total_suite_duration = time.time() - start_suite_time
     mins, secs = divmod(int(total_suite_duration), 60)

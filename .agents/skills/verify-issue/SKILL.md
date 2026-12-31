@@ -22,7 +22,7 @@ Verify that a reported bug or defect is **completely eliminated** (not superfici
 - **Never read Android or iOS application source code** (also enforced mechanically by `.agents/hooks/pre-tool-guard.py`).
 - To determine **Bug Variants** and **Targeted Regression (Blast Radius)**, rely strictly on:
   1. The bug report / `issues/<feature>/ISSUE-TC-XX-*.md` / Jira ticket (steps to reproduce, expected vs actual, screenshots/logs).
-  2. Optional **user/dev summary** passed in the prompt (plain-language root cause summary, PR notes, affected screens/modules/shared components).
+  2. Optional **user/dev summary** passed in the prompt — or an automated black-box hand-off packet at `e2e/issues/<issue-id>/handoff.json` exported by `agentic-sdlc-core` (sanitized behavioral root cause summary, `fix_shape`, `affected_screens`, `flaky_or_crash`, `build_info`, `coverage_assessment`, and `uncovered_qc_steps`).
   3. Existing frozen feature specs (`e2e/<feature>/<feature>.feature`) and flows (`maestro/<Platform>/<feature>/`) inside this workspace.
 
 ## Inputs Required
@@ -55,7 +55,7 @@ Create on Step 1 using [references/issue-verify-template.md](references/issue-ve
 
 ### Step 1 — Intake, Fix-Shape Probes & Verification Plan (`🚦 Gate 1`)
 
-1. Read the bug report (or `issues/<feature>/ISSUE-*.md`) and any dev/user root-cause & blast-radius summary.
+1. Read the bug report (or `issues/<feature>/ISSUE-*.md`), check if `e2e/issues/<issue-id>/handoff.json` exists (auto-prepopulating `fix_shape`, `affected_screens`, `flaky_or_crash`, `build_info`, `matched_frozen_flows`, and `uncovered_qc_steps` — verify it contains zero source-code paths/diffs), and read any dev/user root-cause & blast-radius summary. When `handoff.json` lists `uncovered_qc_steps` (or `coverage_assessment != "exact_frozen_match"`), prioritize proving those exact uncovered QC steps live via Maestro MCP rather than relying solely on frozen flows.
 2. Select **Track** (`Fast` or `Full`) and record it in `e2e/issues/<issue-id>/ISSUE-VERIFY.md`.
 3. **Derive Bug Variants using Black-Box Fix-Shape Probes** (even without reading source code, classify the described fix shape):
    - **Data / Input / Validation:** Test boundaries around the triggering value (`0`, negative, empty, max length, special chars, decimal/currency formatting) AND any other screen sharing that same input/component.
