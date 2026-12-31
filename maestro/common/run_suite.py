@@ -21,11 +21,53 @@ from typing import Optional
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 BDD_SCRIPTS_DIR = WORKSPACE_ROOT / ".agents" / "skills" / "verify-feature" / "scripts"
+RUNNER_SCRIPTS_DIR = WORKSPACE_ROOT / ".agents" / "skills" / "maestro-flow-runner" / "scripts"
 if str(BDD_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(BDD_SCRIPTS_DIR))
 
 PLATFORM_DIR = {"android": "Android", "ios": "iOS"}
 FLOW_ID_RE = re.compile(r"^((?:tc|bv)-\d+)", re.IGNORECASE)
+
+
+def _load_module_from(path: Path, mod_name: str):
+    import importlib.util
+
+    parent = str(path.parent)
+    added = False
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        if added and parent in sys.path:
+            sys.path.remove(parent)
+
+
+def acquire_platform_device_lease(
+    platform: str,
+    explicit_device: Optional[str],
+    target_label: str,
+) -> tuple[Optional[str], Optional[object]]:
+    """Acquire TLA+-verified OS device/simulator lease via inherited Android/iOS runner modules."""
+    if platform == "android":
+        sr_path = RUNNER_SCRIPTS_DIR / "android" / "suite-runner.py"
+        mod = _load_module_from(sr_path, "_qc_android_suite_runner")
+        leased = mod.detect_device(device_arg=explicit_device, target=target_label, enable_lock=True)
+        mod.setup_lock_cleanup(leased)
+        return leased, lambda: mod.release_device_lock(leased)
+    if platform == "ios":
+        sl_path = RUNNER_SCRIPTS_DIR / "ios" / "sim_lease.py"
+        mod = _load_module_from(sl_path, "_qc_ios_sim_lease")
+        leased = mod.lease_simulator(device_arg=explicit_device, target=target_label, enable_lock=True)
+        mod.register_cleanup(leased)
+        return leased, lambda: mod.release(leased)
+    return explicit_device, None
 
 
 def resolve_spec_path(feature: str, explicit_spec: Optional[str]) -> Optional[Path]:
@@ -132,6 +174,7 @@ def main() -> int:
     parser.add_argument("--screenshots", choices=["none", "fail", "all"], default="fail", help="When to capture screenshots")
     parser.add_argument("--timeout", type=int, default=180, help="Per-flow timeout in seconds (default: 180)")
     parser.add_argument("--repro-on-fail", type=int, default=2, help="Independent clean reproduction runs when a flow fails in verify mode (default: 2; 0 to disable)")
+    parser.add_argument("--no-device-lock", action="store_true", help="Skip OS-level emulator/simulator mutex lease acquisition")
     parser.add_argument("--env", action="append", default=[], help="Extra Maestro env var KEY=VAL (repeatable)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned flows without executing Maestro")
     args = parser.parse_args()
@@ -212,92 +255,105 @@ def main() -> int:
     if args.screenshots != "none":
         shots_dir.mkdir(parents=True, exist_ok=True)
 
+    active_device = args.device
+    release_lease_fn = None
+    if not args.no_device_lock:
+        active_device, release_lease_fn = acquire_platform_device_lease(
+            args.platform,
+            args.device,
+            f"qc:{target_slug}",
+        )
+
     results = []
     suite_start = time.monotonic()
     pass_count = fail_count = 0
 
-    for flow in flows:
-        tc_id = extract_tc_id(flow)
-        log_file = logs_dir / f"{tc_id}.log"
-        shot_file = shots_dir / f"{tc_id}.png"
+    try:
+        for flow in flows:
+            tc_id = extract_tc_id(flow)
+            log_file = logs_dir / f"{tc_id}.log"
+            shot_file = shots_dir / f"{tc_id}.png"
 
-        cmd = [maestro_bin]
-        if args.device:
-            cmd += ["--device", args.device]
-        cmd += ["test", str(flow)]
-        for kv in args.env:
-            cmd += ["-e", kv]
+            cmd = [maestro_bin]
+            if active_device:
+                cmd += ["--device", active_device]
+            cmd += ["test", str(flow)]
+            for kv in args.env:
+                cmd += ["-e", kv]
 
-        try:
-            status, combined, error_msg, duration = run_maestro_once(cmd, args.timeout)
-        except FileNotFoundError:
-            print(f"ERROR: Maestro binary not found: {maestro_bin}", file=sys.stderr)
-            return 2
+            try:
+                status, combined, error_msg, duration = run_maestro_once(cmd, args.timeout)
+            except FileNotFoundError:
+                print(f"ERROR: Maestro binary not found: {maestro_bin}", file=sys.stderr)
+                return 2
 
-        log_file.write_text(combined, encoding="utf-8")
+            log_file.write_text(combined, encoding="utf-8")
 
-        shot_rel = ""
-        if args.screenshots == "all" or (args.screenshots == "fail" and status == "FAIL"):
-            if capture_screenshot(args.platform, args.device, shot_file):
-                shot_rel = str(shot_file.relative_to(WORKSPACE_ROOT))
+            shot_rel = ""
+            if args.screenshots == "all" or (args.screenshots == "fail" and status == "FAIL"):
+                if capture_screenshot(args.platform, active_device, shot_file):
+                    shot_rel = str(shot_file.relative_to(WORKSPACE_ROOT))
 
-        repro_runs = 0
-        repro_failures = 0
-        repro_status = ""
-        repro_logs = []
+            repro_runs = 0
+            repro_failures = 0
+            repro_status = ""
+            repro_logs = []
 
-        if status == "FAIL" and args.mode == "verify" and args.repro_on_fail > 0:
-            repro_runs = args.repro_on_fail
-            for idx in range(1, repro_runs + 1):
-                r_status, r_combined, _r_err, _r_dur = run_maestro_once(cmd, args.timeout)
-                r_log = logs_dir / f"{tc_id}.repro{idx}.log"
-                r_log.write_text(r_combined, encoding="utf-8")
-                repro_logs.append(str(r_log.relative_to(WORKSPACE_ROOT)))
-                if r_status == "FAIL":
-                    repro_failures += 1
-            if repro_failures == repro_runs:
-                repro_status = "confirmed"
-            elif repro_failures > 0:
-                repro_status = "flaky"
+            if status == "FAIL" and args.mode == "verify" and args.repro_on_fail > 0:
+                repro_runs = args.repro_on_fail
+                for idx in range(1, repro_runs + 1):
+                    r_status, r_combined, _r_err, _r_dur = run_maestro_once(cmd, args.timeout)
+                    r_log = logs_dir / f"{tc_id}.repro{idx}.log"
+                    r_log.write_text(r_combined, encoding="utf-8")
+                    repro_logs.append(str(r_log.relative_to(WORKSPACE_ROOT)))
+                    if r_status == "FAIL":
+                        repro_failures += 1
+                if repro_failures == repro_runs:
+                    repro_status = "confirmed"
+                elif repro_failures > 0:
+                    repro_status = "flaky"
+                else:
+                    repro_status = "recovered"
+
+            if status == "PASS":
+                pass_count += 1
+                if args.mode == "repro":
+                    print(f"[BASELINE NOT REPRODUCED - PASS] {tc_id} ({duration}s)")
+                else:
+                    print(f"[PASS] {tc_id} ({duration}s)")
             else:
-                repro_status = "recovered"
+                fail_count += 1
+                if args.mode == "repro":
+                    print(f"[BASELINE CONFIRMED - FAIL] {tc_id} ({duration}s) — {error_msg}")
+                else:
+                    repro_tag = ""
+                    if repro_runs > 0:
+                        if repro_status == "confirmed":
+                            repro_tag = f" [repro {repro_failures}/{repro_runs}]"
+                        elif repro_status == "flaky":
+                            repro_tag = f" [FLAKY repro {repro_failures}/{repro_runs}]"
+                        else:
+                            repro_tag = f" [RECOVERED repro 0/{repro_runs}]"
+                    print(f"[FAIL] {tc_id} ({duration}s){repro_tag} — {error_msg}")
 
-        if status == "PASS":
-            pass_count += 1
-            if args.mode == "repro":
-                print(f"[BASELINE NOT REPRODUCED - PASS] {tc_id} ({duration}s)")
-            else:
-                print(f"[PASS] {tc_id} ({duration}s)")
-        else:
-            fail_count += 1
-            if args.mode == "repro":
-                print(f"[BASELINE CONFIRMED - FAIL] {tc_id} ({duration}s) — {error_msg}")
-            else:
-                repro_tag = ""
-                if repro_runs > 0:
-                    if repro_status == "confirmed":
-                        repro_tag = f" [repro {repro_failures}/{repro_runs}]"
-                    elif repro_status == "flaky":
-                        repro_tag = f" [FLAKY repro {repro_failures}/{repro_runs}]"
-                    else:
-                        repro_tag = f" [RECOVERED repro 0/{repro_runs}]"
-                print(f"[FAIL] {tc_id} ({duration}s){repro_tag} — {error_msg}")
-
-        entry = {
-            "tc_id": tc_id,
-            "status": status,
-            "duration_seconds": duration,
-            "flow": str(flow.relative_to(WORKSPACE_ROOT)),
-            "log": str(log_file.relative_to(WORKSPACE_ROOT)),
-            "screenshot": shot_rel,
-            "observed": "" if status == "PASS" else error_msg,
-        }
-        if status == "FAIL" and repro_runs > 0:
-            entry["repro_runs"] = repro_runs
-            entry["repro_failures"] = repro_failures
-            entry["repro_status"] = repro_status
-            entry["repro_logs"] = repro_logs
-        results.append(entry)
+            entry = {
+                "tc_id": tc_id,
+                "status": status,
+                "duration_seconds": duration,
+                "flow": str(flow.relative_to(WORKSPACE_ROOT)),
+                "log": str(log_file.relative_to(WORKSPACE_ROOT)),
+                "screenshot": shot_rel,
+                "observed": "" if status == "PASS" else error_msg,
+            }
+            if status == "FAIL" and repro_runs > 0:
+                entry["repro_runs"] = repro_runs
+                entry["repro_failures"] = repro_failures
+                entry["repro_status"] = repro_status
+                entry["repro_logs"] = repro_logs
+            results.append(entry)
+    finally:
+        if callable(release_lease_fn):
+            release_lease_fn()
 
     total_duration = round(time.monotonic() - suite_start, 1)
     default_plan = (
@@ -315,7 +371,7 @@ def main() -> int:
         "issue_id": args.issue or "",
         "mode": args.mode,
         "platform": args.platform,
-        "device": args.device or "default",
+        "device": active_device or "default",
         "plan_path": plan_rel,
         "run_id": run_id,
         "executed_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -13,7 +13,7 @@ METADATA_COMMENT_RE = re.compile(
     r"|prd|author|helper|see|ref)\s*:",
     re.IGNORECASE,
 )
-AC_PREFIX_RE = re.compile(r"^((?:AC|R)[-_]?\d+)\s*(?:[:—\-]+\s*|\s+)(.+)$", re.IGNORECASE)
+AC_PREFIX_RE = re.compile(r"^((?:AC|TC|BV|R)[-_]?\d+)\s*(?:[:—\-]+\s*|\s+)(.+)$", re.IGNORECASE)
 
 
 def format_semantic_name(raw_name):
@@ -78,7 +78,7 @@ def _step_from_path(yaml_path):
 def parse_flow_metadata(yaml_path):
     """Returns {ac, title, step_title, tags, path} for semantic (03-x/ac-01-y.yaml) or legacy names."""
     base = os.path.basename(yaml_path)
-    m_file = re.match(r"^((?:ac|r|smoke|test)[-_]?\d+)[-_]?(.*)\.(?:yaml|yml)$", base, re.IGNORECASE)
+    m_file = re.match(r"^((?:ac|tc|bv|r|smoke|test)[-_]?\d+)[-_]?(.*)\.(?:yaml|yml)$", base, re.IGNORECASE)
     fallback_title = ""
     if m_file:
         ac_code = m_file.group(1).upper().replace("_", "-")
@@ -114,7 +114,7 @@ def parse_flow_metadata(yaml_path):
             continue
 
         # # AC-1: Title · # R-1: Title · # PROJ-123 AC-1 — Title
-        ac_match = re.search(r"((?:AC|R)-\d+)\s*(?:\([^)]*\))?\s*[:—\-]\s*(.+)", comment, re.IGNORECASE)
+        ac_match = re.search(r"((?:AC|TC|BV|R)-\d+)\s*(?:\([^)]*\))?\s*[:—\-]\s*(.+)", comment, re.IGNORECASE)
         if ac_match:
             ac_code = ac_match.group(1).upper()
             explicit_title = explicit_title or ac_match.group(2).strip()

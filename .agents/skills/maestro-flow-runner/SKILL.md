@@ -19,10 +19,11 @@ Self-contained execution skill for `cross-platform-qc`. Runs standalone against 
 | **Issue verify / baseline repro (0 tokens)** | `python3 maestro/common/run_suite.py --issue <issue-id> --platform <android\|ios> [--mode verify\|repro] [--only BV-01] [--screenshots all]` |
 | **Android full suite runner** (emulator mutex, overlay recovery, logcat digest) | `python3 .agents/skills/maestro-flow-runner/scripts/android/suite-runner.py <target> [options]` |
 | **iOS full suite runner** (sim lease, Terminal monitor, overlay recovery, unified log digest) | `python3 .agents/skills/maestro-flow-runner/scripts/ios/suite-runner.py <target> [options]` |
-| **Android layout/color check vs Figma (dp)** | `python3 .agents/skills/maestro-flow-runner/scripts/android/device.py check <spec.tsv>` |
-| **iOS layout/color check vs Figma (pt)** | `python3 .agents/skills/maestro-flow-runner/scripts/ios/device.py check <spec.tsv>` |
-| **Maestro MCP layout-noise filter (Android + iOS)** | `python3 .agents/skills/maestro-flow-runner/scripts/maestro-mcp-wrapper.py` |
+| **Android layout/color check vs Figma (dp)** | `python3 .agents/skills/maestro-flow-runner/scripts/android/device.py [--device <serial>] check <spec.tsv>` |
+| **iOS layout/color check vs Figma (pt)** | `python3 .agents/skills/maestro-flow-runner/scripts/ios/device.py [--device <UDID>] check <spec.tsv>` |
+| **Maestro MCP layout-noise filter & 20-call circuit breaker** | `python3 .agents/skills/maestro-flow-runner/scripts/maestro-mcp-wrapper.py` |
 | **Token usage tracker** | `python3 .agents/skills/maestro-flow-runner/scripts/token-usage.py <start\|report>` |
+| **Sync / verify inherited Test Engine from twin Dev kits** | `python3 .agents/skills/maestro-flow-runner/scripts/sync_test_engine.py <--check\|--apply>` |
 
 ## Rules
 
