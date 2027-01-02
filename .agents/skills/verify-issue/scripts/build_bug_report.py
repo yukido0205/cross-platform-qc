@@ -66,6 +66,11 @@ def _fmt_num(val: object) -> str:
     return "N/A"
 
 
+def _status(entry: dict) -> str:
+    """Use the same status comparison for validation and verdicts."""
+    return str(entry.get("status", "")).strip().upper()
+
+
 def validate_platform_payload(
     json_path: Path, workspace_root: Path
 ) -> Tuple[dict, List[str]]:
@@ -84,7 +89,7 @@ def validate_platform_payload(
         errors.append(f"[{platform}] Missing 'baseline' object (Before vs After disclosure required).")
         baseline = {}
     else:
-        b_status = str(baseline.get("status", "")).strip().upper()
+        b_status = _status(baseline)
         if b_status not in VALID_BASELINES:
             errors.append(
                 f"[{platform}] Invalid baseline.status '{b_status}'; expected one of {sorted(VALID_BASELINES)}."
@@ -111,7 +116,7 @@ def validate_platform_payload(
         errors.append(f"[{platform}] Missing 'direct_fix' object (BV-01).")
         df = {}
     else:
-        df_status = str(df.get("status", "")).strip().upper()
+        df_status = _status(df)
         df_obs = str(df.get("observed", "")).strip()
         df_shot = str(df.get("screenshot", "")).strip()
         if df_status not in VALID_STATUSES:
@@ -146,7 +151,7 @@ def validate_platform_payload(
                 )
 
     # If direct_fix FAILED, stopping early before variants/regression is valid (saves tokens)
-    direct_failed = str((df or {}).get("status", "")).strip().upper() == "FAIL"
+    direct_failed = _status(df) == "FAIL"
 
     # 3. Bug Variants gate
     variants = raw.get("variants")
@@ -169,7 +174,7 @@ def validate_platform_payload(
             errors.append(f"[{platform}] variants[{idx}] must be an object.")
             continue
         vid = str(var.get("id") or f"BV-{idx + 1:02d}")
-        vst = str(var.get("status", "")).strip().upper()
+        vst = _status(var)
         vobs = str(var.get("observed", "")).strip()
         vshot = str(var.get("screenshot", "")).strip()
         if vst not in VALID_STATUSES:
@@ -207,7 +212,7 @@ def validate_platform_payload(
         if not isinstance(reg, dict):
             errors.append(f"[{platform}] regression[{idx}] must be an object.")
             continue
-        rst = str(reg.get("status", "")).strip().upper()
+        rst = _status(reg)
         if rst not in VALID_STATUSES:
             errors.append(f"[{platform}] regression[{idx}] has invalid status '{rst}'.")
 
@@ -216,29 +221,29 @@ def validate_platform_payload(
 
 def compute_platform_verdict(raw: dict) -> Tuple[str, str]:
     df = raw.get("direct_fix") or {}
-    df_st = str(df.get("status", "")).upper()
+    df_st = _status(df)
     if df_st == "FAIL":
         return "FIX_FAILED", "Direct reproduction (`BV-01`) still fails on fixed build."
     if df_st == "BLOCKED":
         return "BLOCKED", "Direct reproduction (`BV-01`) is blocked."
 
     variants = raw.get("variants") or []
-    failed_vars = [v.get("id", "BV-??") for v in variants if str(v.get("status", "")).upper() == "FAIL"]
+    failed_vars = [v.get("id", "BV-??") for v in variants if _status(v) == "FAIL"]
     if failed_vars:
         return "VARIANT_FAILED", f"Direct fix passed, but variant(s) failed: {', '.join(failed_vars)}."
 
     regression = raw.get("regression") or []
-    failed_regs = [r.get("scope", "regression") for r in regression if str(r.get("status", "")).upper() == "FAIL"]
+    failed_regs = [r.get("scope", "regression") for r in regression if _status(r) == "FAIL"]
     if failed_regs:
         return "REGRESSION_DETECTED", f"Direct fix passed, but regression detected in: {', '.join(failed_regs)}."
 
     blocked_any = any(
-        str(x.get("status", "")).upper() == "BLOCKED" for x in (*variants, *regression)
+        _status(x) == "BLOCKED" for x in (*variants, *regression)
     )
     if blocked_any:
         return "BLOCKED", "One or more variants or regression suites are blocked."
 
-    b_status = str((raw.get("baseline") or {}).get("status", "")).upper()
+    b_status = _status(raw.get("baseline") or {})
     if b_status == "VERIFIED_FAIL":
         return "VERIFIED_FIXED", "Baseline confirmed (FAIL -> PASS), variants & targeted regression clean."
     return (
