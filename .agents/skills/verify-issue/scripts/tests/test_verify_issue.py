@@ -102,6 +102,31 @@ class TestVerifyIssueReport(unittest.TestCase):
             cmd += ["--ios", str(p)]
         return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
+    def test_verdict_uses_the_same_normalized_status_as_validation(self) -> None:
+        cases = [
+            ("direct_fix", " fAiL ", "FIX_FAILED"),
+            ("direct_fix", " blocked ", "BLOCKED"),
+            ("variants", " FAIL ", "VARIANT_FAILED"),
+            ("variants", " blocked ", "BLOCKED"),
+            ("regression", " fail ", "REGRESSION_DETECTED"),
+            ("regression", " BLOCKED ", "BLOCKED"),
+            ("baseline", " verified_fail ", "VERIFIED_FIXED"),
+        ]
+        for field, status, expected in cases:
+            with self.subTest(field=field, status=status), tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                data = _base_payload(ws, "app-8092", "run")
+                entry = data[field][0] if field in ("variants", "regression") else data[field]
+                entry["status"] = status
+                if field in ("direct_fix", "variants") and status.strip().upper() == "FAIL":
+                    entry.update(repro_runs=2, repro_failures=2)
+
+                proc = self._run_builder(ws, "app-8092", "run", data)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"(Verdict: {expected})", proc.stdout)
+                report = ws / "result/issues/app-8092/run/ISSUE-VERIFICATION-REPORT.md"
+                self.assertIn(f"**{expected}**", report.read_text(encoding="utf-8"))
+
     def test_verified_fixed_cross_platform(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
